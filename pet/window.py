@@ -1,0 +1,45 @@
+"""透明置顶无边框窗口：只负责显示当前帧与上报点击，不含行为逻辑。"""
+from PySide6.QtCore import Qt, QPoint, Signal
+from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtWidgets import QWidget
+
+
+class PetWindow(QWidget):
+    clicked = Signal()
+
+    def __init__(self, clip_size):
+        super().__init__()
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.resize(*clip_size)
+        self._pixmap = None
+        self._cache = {}          # path → QPixmap 帧缓存
+
+    def show_frame(self, path):
+        pm = self._cache.get(path)
+        if pm is None:
+            pm = QPixmap(str(path))
+            self._cache[path] = pm
+        self._pixmap = pm
+        self.update()
+
+    def move_to(self, x: float, y: float):
+        self.move(QPoint(round(x), round(y)))
+
+    def paintEvent(self, _):
+        if self._pixmap:
+            p = QPainter(self)
+            p.drawPixmap(0, 0, self._pixmap.scaled(
+                self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def mousePressEvent(self, ev):
+        if self._pixmap is None:
+            return
+        img = self._pixmap.toImage()
+        sx = img.width() / max(self.width(), 1)
+        sy = img.height() / max(self.height(), 1)
+        px = int(ev.position().x() * sx)
+        py = int(ev.position().y() * sy)
+        if 0 <= px < img.width() and 0 <= py < img.height() \
+                and img.pixelColor(px, py).alpha() > 16:
+            self.clicked.emit()   # 透明区域不响应

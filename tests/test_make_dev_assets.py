@@ -10,3 +10,4 @@ def test_build_creates_four_clips(tmp_path):
     assert ring["kind"] == "ring" and ring["ring_entry"] == 12 and ring["frames"] == 60
     for name, m in manifest["clips"].items():
         assert (tmp_path / name / f"frame_{m['frames'] - 1:03d}.png").exists()
+        assert set(m) == {"dir", "frames", "fps", "kind", "ring_entry", "facing", "size", "anchor"}

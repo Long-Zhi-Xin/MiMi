@@ -82,6 +82,35 @@ def ai_matte_frames(rgb_frames: list, model: str = "u2net") -> list:
     return out
 
 
+def rescue_thin_parts(frames_rgb: list, mattes: list, bg: np.ndarray,
+                      threshold: float = 0.12, dilate: int = 10,
+                      opaque_thresh: int = 128) -> list:
+    """AI 抠图细部找回：u2net 会整段漏掉蓬松细尾巴（RGB 里有尾巴、alpha 没有），
+    且可能连续漏几十帧，时域邻帧填补救不回。对策（实验对比 alpha_matting /
+    isnet / 多种色键后的胜者）：在"全片 AI 不透明掩膜并集膨胀 dilate 次"的
+    猫区内，用绿度色键（chroma_key，thr=0.12 实测阴影泄漏最小）把 AI 漏掉的
+    非绿像素捞回：alpha = max(ai_alpha, key_alpha * zone)。区外的地面阴影
+    不受影响；区内阴影仍偏绿、被色键排除。rembg 在透明处把 RGB 清零，故
+    被捞回像素的 RGB 取色键输出（原帧 despill 后）。背景不够绿（绿度 <
+    threshold，色键无法分辨前景）时原样返回。返回新列表，不修改输入。"""
+    if float(bg[1] - max(bg[0], bg[2])) < threshold:
+        return [m.copy() for m in mattes]
+    union = None
+    for m in mattes:
+        opq = m[..., 3] >= opaque_thresh
+        union = opq if union is None else (union | opq)
+    zone = ndimage.binary_dilation(union, iterations=dilate)
+    out = []
+    for rgb, matte in zip(frames_rgb, mattes):
+        keyed = chroma_key(rgb, threshold=threshold)
+        rescue_a = np.where(zone, keyed[..., 3], 0)
+        fr = matte.copy()
+        take = rescue_a > matte[..., 3]           # 仅被捞回处换 RGB（AI 透明处 RGB 已被清零）
+        fr[take] = keyed[take]
+        out.append(fr)
+    return out
+
+
 def keep_largest_component(rgba: np.ndarray, alpha_thresh: int = 8, dilate: int = 5,
                            keep_ratio: float = 0.15, connect_thresh: int = 1) -> np.ndarray:
     """去水印：保留主体（猫）连通域，清零远处小碎块（如水印文字）。
@@ -174,8 +203,11 @@ def process(video, name: str, fps: int, kind: str, height: int,
         paths = extract_frames(video, fps, Path(td))
         rgbs = [np.asarray(Image.open(p).convert("RGB")) for p in paths]
     if key_mode == "ai":
-        # AI 抠图兜底：不依赖背景色估计，走 rembg 逐帧分割
+        # AI 抠图兜底：不依赖背景色估计，走 rembg 逐帧分割；
+        # 再用全片并集区内的绿度色键把 AI 漏掉的细尾巴捞回
         frames = ai_matte_frames(rgbs)
+        bg = np.median(np.stack([estimate_bg(rgb) for rgb in rgbs]), axis=0)
+        frames = rescue_thin_parts(rgbs, frames, bg)
     elif key_mode == "legacy":
         frames = [chroma_key(rgb) for rgb in rgbs]
     else:

@@ -8,11 +8,11 @@
       "ring_entry": 55,
       "facing": "front",
       "size": [
-        494,
+        489,
         500
       ],
       "anchor": [
-        247,
+        244,
         500
       ]
     },
@@ -24,11 +24,11 @@
       "ring_entry": 0,
       "facing": "front",
       "size": [
-        445,
+        446,
         500
       ],
       "anchor": [
-        222,
+        223,
         500
       ]
     },
@@ -40,11 +40,11 @@
       "ring_entry": 0,
       "facing": "left",
       "size": [
-        687,
+        682,
         500
       ],
       "anchor": [
-        343,
+        341,
         500
       ]
     },

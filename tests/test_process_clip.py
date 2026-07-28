@@ -13,6 +13,7 @@ from tools.process_clip import estimate_bg, chroma_key_bg
 from tools.process_clip import keep_largest_component
 from tools.process_clip import align_frames_per_frame
 from tools.process_clip import ai_matte_frames
+from tools.process_clip import rescue_thin_parts
 from tools.process_clip import process
 
 requires_ffmpeg = pytest.mark.skipif(
@@ -249,6 +250,64 @@ def test_ai_matte_frames_returns_rgba_with_subject():
     assert fr.shape == (120, 160, 4) and fr.dtype == np.uint8
     assert (fr[..., 3] > 200).any()      # 有不透明主体
     assert (fr[..., 3] < 30).any()       # 背景被抠掉
+
+
+# ---------- Feature 5: AI 抠图细尾巴找回 ----------
+
+GREEN = (28, 171, 44)      # 实拍绿幕背景色
+FUR = (120, 90, 60)        # 棕色猫毛
+SHADOW = (60, 65, 58)      # 地面暗阴影：近中性色（绿度低，色键会误判为前景，只能靠 zone 拦住）
+
+
+def _rescue_fixture():
+    """合成场景：主体 30x30；细尾巴条 2px 宽紧贴主体（zone 内）；
+    阴影块在右下角远处（zone 外）。AI matte 只给了主体，丢了尾巴。"""
+    rgb = np.full((80, 120, 3), GREEN, np.uint8)
+    rgb[20:50, 40:70] = FUR              # 主体
+    rgb[30:44, 36:38] = FUR              # 细尾巴：主体左侧 2px 宽，间隙 2px
+    rgb[70:78, 100:118] = SHADOW         # 阴影：距主体 > dilate，zone 外
+    matte = np.zeros((80, 120, 4), np.uint8)
+    matte[20:50, 40:70] = (*FUR, 255)    # AI 只抄到主体，尾巴漏掉
+    bg = np.array(GREEN, np.float32) / 255.0
+    return rgb, matte, bg
+
+
+def test_rescue_thin_parts_restores_missing_tail_strip():
+    rgb, matte, bg = _rescue_fixture()
+    out = rescue_thin_parts([rgb], [matte], bg)[0]
+    assert out[30:44, 36:38, 3].min() == 255            # 尾巴被捞回
+    assert np.array_equal(out[30:44, 36:38, :3], np.broadcast_to(FUR, (14, 2, 3)))
+    assert np.array_equal(out[20:50, 40:70], matte[20:50, 40:70])  # 主体不变
+    assert matte[30, 36, 3] == 0                        # 不修改输入
+
+
+def test_rescue_thin_parts_ignores_shadow_outside_zone():
+    rgb, matte, bg = _rescue_fixture()
+    out = rescue_thin_parts([rgb], [matte], bg)[0]
+    assert out[70:78, 100:118, 3].max() == 0            # zone 外阴影不被捞回
+    assert out[0, 0, 3] == 0                            # 纯绿背景仍透明
+
+
+def test_rescue_thin_parts_uses_union_zone_across_frames():
+    # 尾巴区域只在第 1 帧的 matte 里不透明 → 并集 zone 覆盖到第 2 帧，
+    # 第 2 帧 AI 全漏的尾巴也能被捞回（连续漏检多帧的核心场景）
+    rgb, matte, bg = _rescue_fixture()
+    matte_good = matte.copy()
+    matte_good[30:44, 30:38] = (*FUR, 255)              # 第 1 帧 AI 自己抄到了长尾巴
+    rgb2 = np.full((80, 120, 3), GREEN, np.uint8)
+    rgb2[20:50, 40:70] = FUR
+    rgb2[30:44, 30:38] = FUR                            # 长尾巴 8px，超出单帧 matte 膨胀范围
+    out = rescue_thin_parts([rgb, rgb2], [matte_good, matte], bg)
+    assert out[1][30:44, 30:38, 3].min() == 255         # 靠并集 zone 捞回整段尾巴
+
+
+def test_rescue_thin_parts_noop_when_bg_not_green():
+    rgb = np.full((40, 40, 3), (90, 90, 95), np.uint8)  # 灰色背景，色键失效
+    matte = np.zeros((40, 40, 4), np.uint8)
+    matte[10:30, 10:30] = (*FUR, 255)
+    bg = np.array((90, 90, 95), np.float32) / 255.0
+    out = rescue_thin_parts([rgb], [matte], bg)[0]
+    assert np.array_equal(out, matte)
 
 
 @requires_ffmpeg

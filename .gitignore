@@ -1,0 +1,12 @@
+# 原始素材与中间产物不入库（体积大）
+raw/
+frames/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 运行时生成
+config.json
+needs.json

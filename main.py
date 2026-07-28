@@ -40,7 +40,8 @@ def main():
     disp = (round(idle.size[0] * S), round(idle.size[1] * S))  # 屏幕上的实际显示尺寸
 
     geo = QGuiApplication.primaryScreen().availableGeometry()
-    behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=disp)
+    behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=disp,
+                        wander=config.WANDER_ENABLED)
     follow = HeadFollow(total_frames=ring.frames, entry_frames=ring.ring_entry,
                         deadzone=config.DEADZONE_PX, idle_timeout=config.IDLE_TIMEOUT_S,
                         entry_fps=ring.fps, down_clamp_deg=config.DOWN_CLAMP_DEG,

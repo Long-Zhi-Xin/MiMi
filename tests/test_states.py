@@ -52,3 +52,15 @@ def test_walk_clip_matches_direction():
 def test_idle_uses_idle_clip():
     b = _b()
     assert b.current_clip == "idle_sit"
+
+
+def test_wander_disabled_stays_idle_forever():
+    # 一期定稿：wander=False 时待机计时器永不触发走动，位置纹丝不动
+    b = Behavior(screen=(1920, 1080), pet_size=(300, 400),
+                 rng=random.Random(7), wander=False)
+    start = b.pos
+    for _ in range(5000):                   # 5000*0.05s=250s，远超最长待机 60s
+        b.tick(0.05)
+    assert b.state == "idle"
+    assert b.pos == start
+    assert b.current_clip == "idle_sit"

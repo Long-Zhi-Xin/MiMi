@@ -6,3 +6,4 @@ ENGAGE_RADIUS_PX = 320       # 鼠标进入猫头周围此半径才触发跟随�
 IDLE_TIMEOUT_S = 10.0
 DOWN_CLAMP_DEG = 55.0        # 环带低头限制：正下方±55°内夹到边界（低头姿态不自然）
 DISPLAY_SCALE = 0.40         # 显示缩放：素材500px高 → 屏幕上约200px
+WANDER_ENABLED = False       # 一期定稿：小猫原地不动（二期吃喝行为会重新引入移动）

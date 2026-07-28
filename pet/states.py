@@ -8,10 +8,11 @@ ARRIVE_EPS = 6.0
 
 
 class Behavior:
-    def __init__(self, screen, pet_size, rng=None):
+    def __init__(self, screen, pet_size, rng=None, wander: bool = True):
         self.screen = screen
         self.pet_size = pet_size
         self.rng = rng or random.Random()
+        self.wander = wander          # False=原地不动（一期定稿；二期吃喝行为重新引入移动）
         self.pos = ((screen[0] - pet_size[0]) / 2, float(screen[1] - pet_size[1]))
         self.target = self.pos
         self.state = "idle"
@@ -24,6 +25,8 @@ class Behavior:
 
     def tick(self, dt: float):
         if self.state == "idle":
+            if not self.wander:
+                return                # 原地模式：待机计时器不走，永不切入 walk
             self._idle_left -= dt
             if self._idle_left <= 0:
                 self.state = "walk"

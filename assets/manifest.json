@@ -2,10 +2,10 @@
   "clips": {
     "ring_gaze": {
       "dir": "ring_gaze",
-      "frames": 229,
+      "frames": 239,
       "fps": 24,
       "kind": "ring",
-      "ring_entry": 55,
+      "ring_entry": 53,
       "facing": "front",
       "size": [
         489,
@@ -18,7 +18,7 @@
     },
     "idle_sit": {
       "dir": "idle_sit",
-      "frames": 73,
+      "frames": 72,
       "fps": 12,
       "kind": "loop",
       "ring_entry": 0,
@@ -34,7 +34,7 @@
     },
     "walk_left": {
       "dir": "walk_left",
-      "frames": 121,
+      "frames": 120,
       "fps": 12,
       "kind": "loop",
       "ring_entry": 0,
@@ -50,7 +50,7 @@
     },
     "walk_right": {
       "dir": "walk_right",
-      "frames": 61,
+      "frames": 58,
       "fps": 12,
       "kind": "loop",
       "ring_entry": 0,

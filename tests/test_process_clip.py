@@ -435,6 +435,35 @@ def test_trim_ring_seam_noop_when_natural_end_is_best_match():
     assert len(out) == len(frames)
 
 
+def test_trim_ring_seam_opt_in_process_default_off(tmp_path, monkeypatch):
+    # Task: 环缝裁剪改为可选（默认关）。用打桩记录 process 是否调用 trim_ring_seam
+    import tools.process_clip as pc
+    calls = []
+    monkeypatch.setattr(pc, "trim_ring_seam",
+                        lambda frames, entry, **kw: (calls.append(entry), list(frames))[1])
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+    video = _make_green_video(tmp_path)
+    process(video, "r", 12, "ring", 60, 2, "front", tmp_path / "off")
+    assert calls == []                                   # 默认不裁缝合
+    process(video, "r", 12, "ring", 60, 2, "front", tmp_path / "on", trim_seam=True)
+    assert calls == [2]                                  # 显式开启才裁
+
+
+# ---------- Feature 7: --skip-head 丢弃片头异常帧 ----------
+
+
+@requires_ffmpeg
+def test_process_skip_head_drops_first_frames(tmp_path):
+    # AI 生成视频片头常有绿色闪罩，skip_head=N 应恰好少 N 帧入库
+    video = _make_green_video(tmp_path)
+    process(video, "c", 12, "loop", 60, 0, "front", tmp_path / "a0")
+    process(video, "c", 12, "loop", 60, 0, "front", tmp_path / "a2", skip_head=2)
+    m0 = json.loads((tmp_path / "a0" / "manifest.json").read_text("utf-8"))["clips"]["c"]
+    m2 = json.loads((tmp_path / "a2" / "manifest.json").read_text("utf-8"))["clips"]["c"]
+    assert m2["frames"] == m0["frames"] - 2
+
+
 @requires_ffmpeg
 def test_process_updates_existing_manifest(tmp_path):
     video = _make_green_video(tmp_path)

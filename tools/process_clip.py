@@ -256,11 +256,16 @@ def extract_frames(video: Path, fps: int, out_dir: Path) -> list:
 
 def process(video, name: str, fps: int, kind: str, height: int,
             ring_entry: int, facing: str, assets_root,
-            anchor_mode: str = "union", key_mode: str = "bg") -> None:
+            anchor_mode: str = "union", key_mode: str = "bg",
+            skip_head: int = 0, trim_seam: bool = False) -> None:
     video, assets_root = Path(video), Path(assets_root)
     with tempfile.TemporaryDirectory() as td:
         paths = extract_frames(video, fps, Path(td))
         rgbs = [np.asarray(Image.open(p).convert("RGB")) for p in paths]
+    # AI 生成视频片头常有绿色闪罩（实测 ring_gaze 前 2 帧身体区
+    # mean(g-max(r,b)) 比稳态高 ~12），直接丢弃片头 skip_head 帧。
+    # 注意：ring 素材的 --ring-entry 需相应减去 skip_head。
+    rgbs = rgbs[skip_head:]
     if key_mode == "ai":
         # AI 抠图兜底：不依赖背景色估计，走 rembg 逐帧分割；
         # 再用全片并集区内的绿度色键把 AI 漏掉的细尾巴捞回
@@ -282,7 +287,8 @@ def process(video, name: str, fps: int, kind: str, height: int,
         frames = crop_frames(frames, union_bbox(frames))
         frames = scale_frames(frames, height)
         anchor_x = None                               # ring 裁剪后再算，避免去尾帧污染池化统计
-    if kind == "ring":
+    if kind == "ring" and trim_seam:
+        # 实测裁缝对真素材反而加重 wrap 顿挫，改为 --trim-seam 显式开启
         before = len(frames)
         frames = trim_ring_seam(frames, ring_entry)
         print(f"[ok] ring 缝合裁剪: 去尾 {before - len(frames)} 帧, 环长 {len(frames) - ring_entry}")
@@ -322,10 +328,15 @@ def main():
                    help="裁剪对齐方式：union=并集包围盒，per-frame=逐帧脚底锚点")
     p.add_argument("--key", choices=["bg", "legacy", "ai"], default="bg",
                    help="抠图方式：bg=自动背景色，legacy=纯绿 greenness，ai=rembg 逐帧兜底")
+    p.add_argument("--skip-head", type=int, default=0,
+                   help="丢弃片头 N 帧（AI 生成视频首帧绿闪）；ring 的 --ring-entry 需同步减 N")
+    p.add_argument("--trim-seam", action="store_true",
+                   help="ring 环缝自动裁尾（实测可能加重顿挫，默认关）")
     p.add_argument("--out", default="assets", help="素材库根目录")
     a = p.parse_args()
     process(a.video, a.name, a.fps, a.kind, a.height, a.ring_entry, a.facing, a.out,
-            anchor_mode=a.anchor, key_mode=a.key)
+            anchor_mode=a.anchor, key_mode=a.key, skip_head=a.skip_head,
+            trim_seam=a.trim_seam)
 
 
 if __name__ == "__main__":

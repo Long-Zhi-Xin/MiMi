@@ -36,20 +36,23 @@ def main():
     if not (lib["ring_gaze"].frames > lib["ring_gaze"].ring_entry > 0):
         sys.exit("ring_gaze 素材缺少有效入环段：处理时请传 --ring-entry <入环段帧数>")
     ring, idle = lib["ring_gaze"], lib["idle_sit"]
+    S = config.DISPLAY_SCALE
+    disp = (round(idle.size[0] * S), round(idle.size[1] * S))  # 屏幕上的实际显示尺寸
 
     geo = QGuiApplication.primaryScreen().availableGeometry()
-    behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=idle.size)
+    behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=disp)
     follow = HeadFollow(total_frames=ring.frames, entry_frames=ring.ring_entry,
                         deadzone=config.DEADZONE_PX, idle_timeout=config.IDLE_TIMEOUT_S,
-                        entry_fps=ring.fps)
-    win = PetWindow(idle.size)
+                        entry_fps=ring.fps, down_clamp_deg=config.DOWN_CLAMP_DEG)
+    win = PetWindow(disp, scale=S)
 
     def place(clip):
-        """按脚底锚点摆放窗口：不同 clip 尺寸切换时脚底位置不漂移。"""
-        foot = (behavior.pos[0] + idle.size[0] / 2, behavior.pos[1] + idle.size[1])
-        if (win.width(), win.height()) != clip.size:
-            win.resize(*clip.size)
-        win.move_to(foot[0] - clip.anchor[0], foot[1] - clip.anchor[1])
+        """按脚底锚点摆放窗口（尺寸/锚点均按显示缩放）：切换 clip 时脚底不漂移。"""
+        w, h = round(clip.size[0] * S), round(clip.size[1] * S)
+        foot = (behavior.pos[0] + disp[0] / 2, behavior.pos[1] + disp[1])
+        if (win.width(), win.height()) != (w, h):
+            win.resize(w, h)
+        win.move_to(foot[0] - clip.anchor[0] * S, foot[1] - clip.anchor[1] * S)
 
     win.clicked.connect(lambda: print("[pet] 被点了一下（二期接摸摸反应）"))
     place(idle)
@@ -70,8 +73,8 @@ def main():
 
         if behavior.state == "idle":
             mouse = QCursor.pos()
-            head = (behavior.pos[0] + idle.size[0] / 2,
-                    behavior.pos[1] + idle.size[1] * config.HEAD_ANCHOR_RATIO)
+            head = (behavior.pos[0] + disp[0] / 2,
+                    behavior.pos[1] + disp[1] * config.HEAD_ANCHOR_RATIO)
             frame = follow.tick(dt, head, (mouse.x(), mouse.y()))
             if follow.phase != "off":
                 place(ring)

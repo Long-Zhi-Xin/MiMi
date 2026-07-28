@@ -69,3 +69,30 @@ def test_stationary_mouse_never_activates():
     for _ in range(100):
         hf.tick(0.05, (0, 0), (500, 0))
     assert hf.phase == "off"
+
+
+def test_clamp_angle_bottom_arc():
+    hf = _hf()                              # 默认 down_clamp_deg=55
+    assert hf.clamp_angle(270) == 215       # 正下方 → 贴到左边界
+    assert hf.clamp_angle(250) == 215       # 偏左的低头角 → 左边界
+    assert hf.clamp_angle(300) == 325       # 偏右的低头角 → 右边界
+    assert hf.clamp_angle(90) == 90         # 正上方不受影响
+    assert hf.clamp_angle(180) == 180       # 正左不受影响
+
+
+def test_clamp_angle_disabled_when_zero():
+    hf = _hf(down_clamp_deg=0)
+    assert hf.clamp_angle(270) == 270
+
+
+def test_tracking_clamps_mouse_below_head():
+    hf = _hf()
+    for i in range(30):                     # 先移动进入跟踪
+        hf.tick(0.05, (0, 0), (500, -i * 5))
+    assert hf.phase == "tracking"
+    idx = 0
+    for i in range(60):                     # 鼠标始终在头正下方（保持活跃）
+        idx = hf.tick(0.05, (0, 0), (0, 500 + i * 5))
+    expected = hf.entry + int(hf.target_loop_pos(215)) % hf.loop
+    assert idx == expected                  # 停在 215° 的帧而非 270° 的帧
+    assert idx != hf.entry + int(hf.target_loop_pos(270)) % hf.loop

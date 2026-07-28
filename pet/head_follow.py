@@ -11,7 +11,8 @@ OFF, ENTERING, TRACKING, EXITING = "off", "entering", "tracking", "exiting"
 class HeadFollow:
     def __init__(self, total_frames: int, entry_frames: int,
                  deadzone: float = 80.0, idle_timeout: float = 10.0,
-                 track_speed_deg: float = 240.0, entry_fps: float = 24.0):
+                 track_speed_deg: float = 240.0, entry_fps: float = 24.0,
+                 down_clamp_deg: float = 55.0):
         assert total_frames > entry_frames > 0, "需要 total_frames > entry_frames > 0"
         self.entry = entry_frames
         self.loop = total_frames - entry_frames
@@ -19,6 +20,7 @@ class HeadFollow:
         self.idle_timeout = idle_timeout
         self.track_speed = track_speed_deg
         self.entry_fps = entry_fps
+        self.down_clamp = down_clamp_deg
         self.reset()
 
     def reset(self):
@@ -35,6 +37,15 @@ class HeadFollow:
 
     def target_loop_pos(self, angle: float) -> float:
         return ((180.0 - angle) % 360.0) / 360.0 * self.loop
+
+    def clamp_angle(self, angle: float) -> float:
+        """把正下方（270°）±down_clamp 弧段内的角度夹到最近的边界，避免不自然的低头。"""
+        if self.down_clamp <= 0:
+            return angle
+        lo, hi = 270.0 - self.down_clamp, 270.0 + self.down_clamp
+        if lo < angle < hi:
+            return lo if angle <= 270.0 else hi
+        return angle
 
     def tick(self, dt: float, head, mouse) -> int:
         """推进一帧，返回 ring 素材全局帧号。phase==off 时返回值无意义（调用方切待机动画）。"""
@@ -62,7 +73,7 @@ class HeadFollow:
                 self.phase = EXITING
                 return self._ring_frame()
             if math.hypot(mouse[0] - head[0], mouse[1] - head[1]) >= self.deadzone:
-                self._slide_towards(self.target_loop_pos(self.mouse_angle(head, mouse)), dt)
+                self._slide_towards(self.target_loop_pos(self.clamp_angle(self.mouse_angle(head, mouse))), dt)
             return self._ring_frame()
         # EXITING：先沿环最短弧滑回最左（loop_pos→0），再倒放入环段回正面
         if self.loop_pos != 0.0:

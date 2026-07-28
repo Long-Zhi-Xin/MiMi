@@ -7,18 +7,22 @@ from PySide6.QtWidgets import QWidget
 class PetWindow(QWidget):
     clicked = Signal()
 
-    def __init__(self, clip_size):
+    def __init__(self, clip_size, scale: float = 1.0):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.resize(*clip_size)
+        self.scale = scale
         self._pixmap = None
-        self._cache = {}          # path → QPixmap 帧缓存
+        self._cache = {}          # path → QPixmap 帧缓存（已按 scale 预缩放）
 
     def show_frame(self, path):
         pm = self._cache.get(path)
         if pm is None:
             pm = QPixmap(str(path))
+            if self.scale != 1.0 and pm.height() > 0:
+                pm = pm.scaledToHeight(round(pm.height() * self.scale),
+                                       Qt.SmoothTransformation)
             self._cache[path] = pm
         self._pixmap = pm
         self.update()

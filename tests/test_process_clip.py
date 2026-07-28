@@ -70,11 +70,35 @@ def test_chroma_key_bg_cat_pixel_opaque():
 
 
 def test_chroma_key_bg_mixed_pixel_partial_alpha():
+    # 色度边界像素：75% 背景 + 25% 猫毛，其色度距离落在 lo..hi 之间
     cat = np.array((120, 90, 60), np.float32)
-    mix = ((cat + np.array(BG, np.float32)) / 2).astype(np.uint8)  # 50% 混合边缘
+    mix = (0.75 * np.array(BG, np.float32) + 0.25 * cat).astype(np.uint8)
     img = np.full((1, 1, 3), mix, np.uint8)
     out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
     assert 0 < out[0, 0, 3] < 255
+
+
+def test_chroma_key_bg_shadow_on_floor_transparent():
+    # 地面阴影：与背景同色度但更暗（bg*0.55）→ 应全透明
+    shadow = tuple(round(c * 0.55) for c in BG)  # (55, 88, 50)
+    img = np.full((2, 2, 3), shadow, np.uint8)
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert out[..., 3].max() == 0
+
+
+def test_chroma_key_bg_highlight_on_floor_transparent():
+    # 地面高光：与背景同色度但更亮（bg*1.3，截断到 255）→ 应全透明
+    hi = tuple(min(round(c * 1.3), 255) for c in BG)
+    img = np.full((2, 2, 3), hi, np.uint8)
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert out[..., 3].max() == 0
+
+
+def test_chroma_key_bg_white_fur_opaque():
+    # 白毛是中性色度，背景是绿色度 → 距离足够大，必须全不透明
+    img = np.full((2, 2, 3), (230, 230, 225), np.uint8)
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert out[..., 3].min() == 255
 
 
 def test_chroma_key_bg_despill_suppresses_green_cast():
@@ -126,6 +150,19 @@ def test_crop_frames():
 def test_scale_frames_keeps_ratio():
     out = scale_frames([np.zeros((80, 60, 4), np.uint8)], target_h=40)
     assert out[0].shape == (40, 30, 4)
+
+
+def test_scale_frames_sharpens_alpha_fringe():
+    # 缩放后的半透明边缘应被锐化：中低 alpha 压低、中高 alpha 抬升，极值不变
+    fr = np.zeros((8, 8, 4), np.uint8)
+    fr[:2, :, 3] = 64
+    fr[2:4, :, 3] = 192
+    fr[4:6, :, 3] = 255
+    out = scale_frames([fr], target_h=8)[0]     # 同尺寸，只看锐化效果
+    assert out[0, 0, 3] < 64
+    assert out[2, 0, 3] > 192
+    assert out[4, 0, 3] == 255
+    assert out[7, 0, 3] == 0
 
 
 def test_union_bbox_margin_clamped_both_sides():

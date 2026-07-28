@@ -31,13 +31,37 @@ def estimate_bg(rgb: np.ndarray, border: int = 12) -> np.ndarray:
     return (np.median(strips, axis=0) / 255.0).astype(np.float32)
 
 
-def chroma_key_bg(rgb: np.ndarray, bg: np.ndarray, lo: float = 0.10, hi: float = 0.30,
-                  despill: float = 0.9) -> np.ndarray:
-    """基于与背景色的欧氏色距抠图：dist<=lo 全透明，>=hi 全不透明，中间线性过渡。
-    仍做绿色溢出抑制（despill，同 chroma_key 的 greenness 逻辑）。返回 RGBA uint8。"""
+def chroma_key_bg(rgb: np.ndarray, bg: np.ndarray, lo: float = 0.028, hi: float = 0.042,
+                  despill: float = 0.9, eps: float = 1e-6,
+                  cap_bright: float = 1.45, soft_bright: float = 0.15,
+                  cap_dark: float = 0.65, soft_dark: float = 0.10,
+                  gate_lo: float = 0.70, gate_hi: float = 0.85,
+                  sharpen: int = 3) -> np.ndarray:
+    """阴影鲁棒抠图（在真实素材上标定）。实测：地面阴影/高光的色度
+    c=f/(r+g+b) 落在“bg 色度 ↔ 中性灰 (1/3,1/3,1/3)”的去饱和直线附近
+    （地板比墙面更绿，故直线向更饱和一侧延伸，t 仅在中性端截断）。
+    alpha 取三项最大值：
+    1) 线距项：色度到该直线的距离 perp，<=lo 全透明，>=hi 全不透明；
+    2) 亮白捞回：白毛也是中性色度，但亮度 ratio 远超地面（> cap_bright）；
+    3) 暗毛捞回：深色条纹/尾尖为暗中性色（ratio < cap_dark），仅在色度
+       靠近中性端（t 过 gate 门控）时生效，避免把偏绿的暗阴影捞成前景。
+    最后用 sharpen 次 smoothstep 陡化过渡带，压缩半透明雾状残留。
+    仍做绿色溢出抑制（despill）。返回 RGBA uint8。"""
     f = rgb.astype(np.float32) / 255.0
-    dist = np.sqrt(((f - bg.astype(np.float32)) ** 2).sum(axis=-1))
-    alpha = np.clip((dist - lo) / (hi - lo), 0.0, 1.0)
+    bg = bg.astype(np.float32)
+    chroma = f / (f.sum(axis=-1, keepdims=True) + eps)
+    bg_chroma = bg / (bg.sum() + eps)
+    d = np.float32(1.0 / 3.0) - bg_chroma                 # 去饱和方向：bg色度→中性灰
+    t = ((chroma - bg_chroma) @ d) / ((d ** 2).sum() + eps)
+    t_line = np.minimum(t, 1.0)                           # 中性端截断，饱和端延伸
+    perp = np.sqrt(((chroma - (bg_chroma + t_line[..., None] * d)) ** 2).sum(axis=-1))
+    alpha = np.clip((perp - lo) / (hi - lo), 0.0, 1.0)
+    ratio = f.mean(axis=-1) / (bg.mean() + eps)           # 亮度/背景亮度
+    alpha = np.maximum(alpha, np.clip((ratio - cap_bright) / soft_bright, 0.0, 1.0))
+    gate = np.clip((t - gate_lo) / (gate_hi - gate_lo), 0.0, 1.0)
+    alpha = np.maximum(alpha, np.clip((cap_dark - ratio) / soft_dark, 0.0, 1.0) * gate)
+    for _ in range(sharpen):                              # smoothstep 陡化过渡带
+        alpha = alpha * alpha * (3.0 - 2.0 * alpha)
     r, g, b = f[..., 0], f[..., 1], f[..., 2]
     greenness = g - np.maximum(r, b)                      # >0 越绿
     g2 = g - np.clip(greenness, 0.0, None) * despill      # despill
@@ -95,12 +119,19 @@ def align_frames_per_frame(frames: list, alpha_thresh: int = 8, margin: int = 8)
     return out
 
 
-def scale_frames(frames: list, target_h: int) -> list:
+def scale_frames(frames: list, target_h: int, sharpen: int = 2) -> list:
+    """LANCZOS 缩放会在轮廓外扩散出半透明边缘，缩放后对 alpha 做
+    sharpen 次 smoothstep 锐化，压缩雾状边（极值 0/255 不变）。"""
     out = []
     for fr in frames:
         img = Image.fromarray(fr, "RGBA")
         w = max(round(img.width * target_h / img.height), 1)
-        out.append(np.asarray(img.resize((w, target_h), Image.LANCZOS)))
+        arr = np.asarray(img.resize((w, target_h), Image.LANCZOS)).copy()
+        a = arr[..., 3].astype(np.float32) / 255.0
+        for _ in range(sharpen):
+            a = a * a * (3.0 - 2.0 * a)
+        arr[..., 3] = np.round(a * 255).astype(np.uint8)
+        out.append(arr)
     return out
 
 

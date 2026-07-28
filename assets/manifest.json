@@ -81,6 +81,22 @@
       ],
       "h_left": 84,
       "h_right": 146
+    },
+    "pet_react": {
+      "dir": "pet_react",
+      "frames": 95,
+      "fps": 24,
+      "kind": "once",
+      "ring_entry": 0,
+      "facing": "front",
+      "size": [
+        438,
+        500
+      ],
+      "anchor": [
+        296,
+        500
+      ]
     }
   }
 }

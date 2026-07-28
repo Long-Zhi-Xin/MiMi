@@ -78,7 +78,9 @@ def process(video, name: str, fps: int, kind: str, height: int,
     manifest["clips"][name] = {"dir": name, "frames": len(frames), "fps": fps,
                                "kind": kind, "ring_entry": ring_entry, "facing": facing,
                                "size": [w, h], "anchor": [w // 2, h]}
-    mpath.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
+    tmp = mpath.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(mpath)
     print(f"[ok] {name}: {len(frames)} 帧 → {clip_dir}")
 
 

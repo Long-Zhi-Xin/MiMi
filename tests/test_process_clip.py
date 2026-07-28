@@ -1,12 +1,17 @@
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw
 
 from tools.process_clip import chroma_key, union_bbox, crop_frames, scale_frames
 from tools.process_clip import process
+
+requires_ffmpeg = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 
 
 def test_pure_green_becomes_transparent():
@@ -81,6 +86,7 @@ def _make_green_video(tmp: Path) -> Path:
     return video
 
 
+@requires_ffmpeg
 def test_process_end_to_end(tmp_path):
     video = _make_green_video(tmp_path)
     root = tmp_path / "assets"
@@ -97,6 +103,7 @@ def test_process_end_to_end(tmp_path):
     assert (root / "walk_left" / f"frame_{m['frames'] - 1:03d}.png").exists()
 
 
+@requires_ffmpeg
 def test_process_updates_existing_manifest(tmp_path):
     video = _make_green_video(tmp_path)
     root = tmp_path / "assets"

@@ -130,6 +130,26 @@ def test_keep_largest_component_fully_transparent_unchanged():
     assert np.array_equal(out, img)
 
 
+def test_keep_component_at_least_15pct_of_largest():
+    # 第二块是最大块的 20%，距离 30px（膨胀够不着）→ 两块都保留
+    img = np.zeros((80, 120, 4), np.uint8)
+    img[10:30, 10:30] = (120, 90, 60, 255)   # 主体：20x20=400
+    img[10:18, 60:70] = (120, 90, 60, 255)   # 碎块：8x10=80=20%，x 方向隔30px
+    out = keep_largest_component(img)
+    assert out[10:30, 10:30, 3].min() == 255
+    assert out[10:18, 60:70, 3].min() == 255
+
+
+def test_keep_thin_tail_strip_within_dilation_reach():
+    # 2px 宽的“尾巴”条，最近点距主体 4px，且面积 < 15%（只能靠膨胀连通保住）
+    img = np.zeros((80, 120, 4), np.uint8)
+    img[10:40, 10:40] = (120, 90, 60, 255)   # 主体：30x30=900
+    img[20:60, 44:46] = (120, 90, 60, 255)   # 尾巴：40x2=80 < 135(15%)，间隙 4px
+    out = keep_largest_component(img)
+    assert out[20:60, 44:46, 3].min() == 255
+    assert out[10:40, 10:40, 3].min() == 255
+
+
 def _blob(x, y, w=100, h=80):
     fr = np.zeros((h, w, 4), np.uint8)
     fr[y:y + 10, x:x + 10, 3] = 255

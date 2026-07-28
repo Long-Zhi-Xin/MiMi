@@ -82,15 +82,25 @@ def ai_matte_frames(rgb_frames: list, model: str = "u2net") -> list:
     return out
 
 
-def keep_largest_component(rgba: np.ndarray, alpha_thresh: int = 8) -> np.ndarray:
-    """只保留最大不透明连通域（猫），其余（如水印文字）alpha 清零。无不透明像素时原样返回。"""
-    labels, n = ndimage.label(rgba[..., 3] > alpha_thresh)
-    if n == 0:
+def keep_largest_component(rgba: np.ndarray, alpha_thresh: int = 8, dilate: int = 5,
+                           keep_ratio: float = 0.15, connect_thresh: int = 1) -> np.ndarray:
+    """去水印：保留主体（猫）连通域，清零远处小碎块（如水印文字）。
+    实测：rembg 对细尾巴/运动模糊给出断开或仅靠极软 alpha 相连的碎块，
+    直接取最大连通域会把尾巴整段删掉。对策：
+    1) 连通性在“软掩膜(alpha>connect_thresh) 膨胀 dilate 次”上判定，
+       让几乎相接/软连接的尾巴并入主体；输出 alpha 不膨胀、不修改。
+    2) 碎块硬像素数(alpha>alpha_thresh) ≥ 最大块的 keep_ratio 也保留
+       （极端断开兜底；水印文字远小于此比例）。无不透明像素时原样返回。"""
+    hard = rgba[..., 3] > alpha_thresh
+    if not hard.any():
         return rgba.copy()
-    counts = np.bincount(labels.ravel())
-    counts[0] = 0                                         # 背景不参与
+    conn = ndimage.binary_dilation(rgba[..., 3] > connect_thresh, iterations=dilate)
+    labels, n = ndimage.label(conn)
+    counts = np.bincount(labels[hard].ravel(), minlength=n + 1)  # 按硬像素计碎块大小
+    counts[0] = 0
+    keep = counts >= max(counts.max() * keep_ratio, 1)
     out = rgba.copy()
-    out[..., 3] = np.where(labels == counts.argmax(), rgba[..., 3], 0)
+    out[..., 3] = np.where(keep[labels], rgba[..., 3], 0)
     return out
 
 
@@ -132,9 +142,10 @@ def align_frames_per_frame(frames: list, alpha_thresh: int = 8, margin: int = 8)
     return out
 
 
-def scale_frames(frames: list, target_h: int, sharpen: int = 2) -> list:
+def scale_frames(frames: list, target_h: int, sharpen: int = 1) -> list:
     """LANCZOS 缩放会在轮廓外扩散出半透明边缘，缩放后对 alpha 做
-    sharpen 次 smoothstep 锐化，压缩雾状边（极值 0/255 不变）。"""
+    sharpen 次 smoothstep 锐化，压缩雾状边（极值 0/255 不变）。
+    实测 2 次会把蓬松尾巴的中 alpha 压没（幽灵尾），故默认 1 次。"""
     out = []
     for fr in frames:
         img = Image.fromarray(fr, "RGBA")

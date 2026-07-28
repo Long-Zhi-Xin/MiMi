@@ -96,3 +96,52 @@ def test_tracking_clamps_mouse_below_head():
     expected = hf.entry + int(hf.target_loop_pos(215)) % hf.loop
     assert idx == expected                  # 停在 215° 的帧而非 270° 的帧
     assert idx != hf.entry + int(hf.target_loop_pos(270)) % hf.loop
+
+
+# ---------- 触发半径：只在猫头附近才跟随 ----------
+
+
+def test_far_moving_mouse_never_engages():
+    hf = _hf(engage_radius=320)
+    for i in range(50):                     # 鼠标一直在动，但距离≈600px
+        hf.tick(0.05, (0, 0), (600, -i * 5))
+    assert hf.phase == "off"
+
+
+def test_mouse_within_radius_engages():
+    hf = _hf(engage_radius=320)
+    hf.tick(0.05, (0, 0), (200, 0))         # 首帧只记录位置
+    hf.tick(0.05, (0, 0), (190, -10))       # 动了且距离 < 320
+    assert hf.phase == "entering"
+
+
+def test_tracking_far_jump_exits_and_stays_out():
+    hf = _hf(engage_radius=320)
+    for i in range(30):                     # 在半径内进入跟踪
+        hf.tick(0.05, (0, 0), (200, -i * 5))
+    assert hf.phase == "tracking"
+    phases = []
+    for i in range(80):                     # 跳到 600px 外且持续移动
+        hf.tick(0.05, (0, 0), (600 + i * 3, -(i % 7)))
+        phases.append(hf.phase)
+    assert phases[0] == "exiting"           # 超出滞回半径立即优雅回正
+    assert "tracking" not in phases and "entering" not in phases  # 远处移动不恢复
+    assert hf.phase == "off"                # 最终回正完成
+
+
+def test_return_within_radius_resumes():
+    hf = _hf(engage_radius=320)
+    for i in range(30):
+        hf.tick(0.05, (0, 0), (200, -i * 5))
+    assert hf.phase == "tracking"
+    hf.tick(0.05, (0, 0), (600, 0))         # 跳远 → 退出
+    assert hf.phase == "exiting"
+    hf.tick(0.05, (0, 0), (250, -20))       # 回到半径内且在动 → 恢复
+    assert hf.phase in ("tracking", "entering")
+
+
+def test_default_engage_radius_is_effectively_unlimited():
+    hf = _hf()                              # 不传 engage_radius → 旧行为
+    hf.tick(0.05, (0, 0), (5000, 0))
+    hf.tick(0.05, (0, 0), (4900, -100))
+    assert hf.phase == "entering"

@@ -12,6 +12,8 @@ from tools.process_clip import chroma_key, union_bbox, crop_frames, scale_frames
 from tools.process_clip import estimate_bg, chroma_key_bg
 from tools.process_clip import keep_largest_component
 from tools.process_clip import align_frames_per_frame
+from tools.process_clip import foot_anchor_x
+from tools.process_clip import trim_ring_seam
 from tools.process_clip import ai_matte_frames
 from tools.process_clip import rescue_thin_parts
 from tools.process_clip import process
@@ -200,13 +202,57 @@ def test_union_bbox_margin_clamped_both_sides():
 
 def test_align_frames_per_frame_removes_traversal():
     frames = [_blob(10, 30), _blob(60, 30)]  # 同尺寸方块，x 位移不同
-    out = align_frames_per_frame(frames, margin=4)
+    out, anchor_x = align_frames_per_frame(frames, margin=4)
     assert out[0].shape == out[1].shape
     assert np.array_equal(out[0][..., 3], out[1][..., 3])  # 位置一致，横移被消除
     H, W = out[0].shape[:2]
     ys, xs = np.nonzero(out[0][..., 3] > 8)
-    assert abs(xs.mean() - (W - 1) / 2) <= 1               # 底边居中
+    assert abs(xs.mean() - anchor_x) <= 1                  # 脚部质心落在返回锚点上
     assert ys.max() == H - 1 - 4                           # 贴底（保留 margin）
+
+
+def _body_with_tail(tail_side: str) -> np.ndarray:
+    """合成帧：身体方块贴近底部（脚），细尾巴条在上半部偏一侧。"""
+    fr = np.zeros((100, 120, 4), np.uint8)
+    fr[60:91, 45:66, 3] = 255                # 身体：底部方块，脚在 45..65
+    if tail_side == "right":
+        fr[30:37, 70:111, 3] = 255           # 尾巴甩右
+    else:
+        fr[30:37, 10:41, 3] = 255            # 尾巴甩左
+    return fr
+
+
+def test_foot_anchor_x_uses_bottom_strip_not_canvas_center():
+    fr = _body_with_tail("right")            # 尾巴把 bbox 拉向右侧
+    ax = foot_anchor_x([fr])
+    assert abs(ax - 55) <= 1                 # 脚部（身体底边）质心 x=55
+    assert ax != fr.shape[1] // 2            # 而不是画布中心 60
+
+
+def test_foot_anchor_x_pools_pixels_over_all_frames():
+    fr1 = np.zeros((50, 100, 4), np.uint8)
+    fr1[45:, 10:21, 3] = 255                 # 脚 x=10..20
+    fr2 = np.zeros((50, 100, 4), np.uint8)
+    fr2[45:, 30:41, 3] = 255                 # 脚 x=30..40
+    assert abs(foot_anchor_x([fr1, fr2]) - 25) <= 1
+
+
+def test_foot_anchor_x_fallback_center_when_empty():
+    fr = np.zeros((50, 100, 4), np.uint8)
+    fr[0:5, 0:5, 3] = 255                    # 只有顶部像素，底条为空
+    assert foot_anchor_x([fr]) == 50
+
+
+def test_align_frames_per_frame_tail_flip_keeps_body_fixed():
+    # 尾巴左右甩动会改变 bbox 中心，但身体（脚部质心）不应位移
+    frames = [_body_with_tail("right"), _body_with_tail("left")]
+    out, anchor_x = align_frames_per_frame(frames)
+    assert out[0].shape == out[1].shape
+    H = out[0].shape[0]
+    assert np.array_equal(out[0][H // 2:, :, 3], out[1][H // 2:, :, 3])  # 下半部（身体）逐像素一致
+    for fr in out:                           # 每帧脚部质心都落在返回锚点上
+        strip = fr[int(H * 0.82):, :, 3] > 64
+        assert abs(np.nonzero(strip)[1].mean() - anchor_x) <= 1
 
 
 @requires_ffmpeg
@@ -330,11 +376,63 @@ def test_process_end_to_end(tmp_path):
     m = manifest["clips"]["walk_left"]
     assert m["kind"] == "loop" and m["facing"] == "left"
     assert m["frames"] >= 10 and m["size"][1] == 60
-    assert m["anchor"] == [m["size"][0] // 2, m["size"][1]]
+    assert m["anchor"][1] == m["size"][1]              # 锚点 y 仍在脚底
+    assert 0 <= m["anchor"][0] < m["size"][0]          # 锚点 x = 脚部质心（不再强制画布中心）
     first = np.asarray(Image.open(root / "walk_left" / "frame_000.png"))
     assert first.shape[2] == 4
     assert first[0, 0, 3] < 30          # 角落（原绿幕处）应透明
     assert (root / "walk_left" / f"frame_{m['frames'] - 1:03d}.png").exists()
+
+
+# ---------- Feature 6: ring 缝合自动裁剪 ----------
+
+
+def _ring_frames(entry: int, loop_patterns: list) -> list:
+    """每个 pattern 值生成一帧：40x40 画布上放置 x=pattern*2 处的方块。"""
+    frames = []
+    for v in [f"e{i}" for i in range(entry)] + loop_patterns:
+        fr = np.zeros((40, 40, 4), np.uint8)
+        if isinstance(v, str):               # 入环帧：独特图案（顶部横条）
+            fr[0:4, :, :] = 255
+            fr[0:4, int(v[1:]) * 3:(int(v[1:]) + 1) * 3, 0] = 128
+        else:
+            fr[20:32, v * 2:v * 2 + 8] = 255
+        frames.append(fr)
+    return frames
+
+
+def test_trim_ring_seam_cuts_before_best_match():
+    # 环 16 帧：0..11 正常巡回，最后 4 帧是早期帧的重复，其中 loop[14]==loop[0]
+    patterns = list(range(12)) + [10, 11, 0, 1]
+    frames = _ring_frames(3, patterns)
+    out = trim_ring_seam(frames, ring_entry=3)
+    assert len(out) == 3 + 14                            # 环止于 loop[14] 之前
+    assert np.array_equal(out[-1], frames[3 + 13])       # 最后一帧是 loop[13]
+    assert np.array_equal(out[:3], frames[:3])           # 入环段不动
+
+
+def test_trim_ring_seam_guards_min_loop_length():
+    # 环仅 8 帧，最佳匹配在 loop[6]，裁到那会让环长 <8 → 不裁
+    patterns = [0, 1, 2, 3, 4, 5, 0, 6]
+    frames = _ring_frames(2, patterns)
+    out = trim_ring_seam(frames, ring_entry=2)
+    assert len(out) == len(frames)
+
+
+def test_trim_ring_seam_search_tail_limits_range():
+    # 完全重复出现在倒数第 5 帧，但 search_tail=3 只看最后 3 帧 → 选不到它
+    patterns = list(range(20)) + [0, 17, 18, 19, 5]
+    frames = _ring_frames(0, patterns)
+    out = trim_ring_seam(frames, ring_entry=0, search_tail=3)
+    assert len(frames) - len(out) <= 3
+
+
+def test_trim_ring_seam_noop_when_natural_end_is_best_match():
+    # 最佳匹配就是自然末帧（尾部没有更早的重复帧）→ 裁尾无益，不裁
+    patterns = list(range(15)) + [0]
+    frames = _ring_frames(2, patterns)
+    out = trim_ring_seam(frames, ring_entry=2)
+    assert len(out) == len(frames)
 
 
 @requires_ffmpeg

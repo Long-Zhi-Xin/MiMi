@@ -165,21 +165,44 @@ def crop_frames(frames: list, bbox: tuple) -> list:
     return [fr[t:b, l:r] for fr in frames]
 
 
-def align_frames_per_frame(frames: list, alpha_thresh: int = 8, margin: int = 8) -> list:
-    """逐帧裁剪各自 bbox 后，以“脚底中心”（bbox 底边中点）对齐到统一画布：
-    画布宽=各帧裁剪宽最大值，高=各帧裁剪高最大值；每帧贴到底边居中位置。
-    返回同尺寸 RGBA 帧列表。"""
+def foot_anchor_x(frames: list, alpha_thresh: int = 64, bottom_frac: float = 0.18) -> int:
+    """脚部质心锚点 x：全部帧底部 bottom_frac 行内不透明像素的平均 x
+    （像素池化统计）。尾巴救回后画布带不对称尾部边距且各剪辑不同，
+    画布中心对齐会让身体在剪辑切换时闪跳；脚部质心才是身体的稳定
+    参照。底条无像素时回退画布中心 w//2。"""
+    h, w = frames[0].shape[:2]
+    top = h - max(int(round(h * bottom_frac)), 1)
+    xs = np.concatenate([np.nonzero(fr[top:, :, 3] >= alpha_thresh)[1] for fr in frames])
+    return int(round(xs.mean())) if len(xs) else w // 2
+
+
+def align_frames_per_frame(frames: list, alpha_thresh: int = 8, margin: int = 8,
+                           bottom_frac: float = 0.18) -> tuple:
+    """逐帧裁剪各自 bbox 后，以“脚部质心”（各帧自己底条不透明像素的
+    平均 x）对齐到统一画布：bbox 中心会随尾巴甩动而漂移（行走拖影），
+    脚部质心才稳。底条行数按统一画布高 H 计（而非各帧裁剪高），
+    与入库后在统一画布上的测量一致，否则裁剪高度波动会引入几像素
+    对齐抖动。画布宽 = 各帧相对脚部质心的左伸/右伸最大值之和；
+    每帧贴到脚部质心落在 x=max_left 处、贴底。
+    返回 (同尺寸 RGBA 帧列表, 公共脚部锚点 x=max_left)。"""
     cropped = [crop_frames([fr], union_bbox([fr], alpha_thresh, margin))[0] for fr in frames]
-    W = max(c.shape[1] for c in cropped)
     H = max(c.shape[0] for c in cropped)
-    out = []
+    rows = max(int(round(H * bottom_frac)), 1)
+    feet = []
     for c in cropped:
+        xs = np.nonzero(c[max(c.shape[0] - rows, 0):, :, 3] >= 64)[1]
+        feet.append(int(round(xs.mean())) if len(xs) else c.shape[1] // 2)
+    max_left = max(feet)
+    max_right = max(c.shape[1] - f for c, f in zip(cropped, feet))
+    W = max_left + max_right
+    out = []
+    for c, f in zip(cropped, feet):
         h, w = c.shape[:2]
         canvas = np.zeros((H, W, 4), np.uint8)
-        x, y = (W - w) // 2, H - h
+        x, y = max_left - f, H - h
         canvas[y:y + h, x:x + w] = c
         out.append(canvas)
-    return out
+    return out, max_left
 
 
 def scale_frames(frames: list, target_h: int, sharpen: int = 1) -> list:
@@ -197,6 +220,31 @@ def scale_frames(frames: list, target_h: int, sharpen: int = 1) -> list:
         arr[..., 3] = np.round(a * 255).astype(np.uint8)
         out.append(arr)
     return out
+
+
+def trim_ring_seam(frames: list, ring_entry: int, search_tail: int = 30,
+                   min_loop: int = 8) -> list:
+    """ring 缝合裁剪：AI 生成视频结尾回不到起始姿态，环 wrap 时可见跳变。
+    在环尾 search_tail 帧内找与 loop[0] 最相似的帧 k（RGBA 缩到 ~64px 高
+    后平均绝对差最小），裁掉 k 及其后所有帧——环恰好在最佳匹配帧之前
+    结束，wrap 回 loop[0] 即无缝。保底：裁后环长需 ≥ min_loop，候选为空
+    时原样返回。"""
+    loop = frames[ring_entry:]
+    n = len(loop)
+    lo = max(n - search_tail, min_loop)
+    if lo >= n:
+        return list(frames)
+
+    def small(fr):
+        img = Image.fromarray(fr, "RGBA")
+        w = max(round(img.width * 64 / img.height), 1)
+        return np.asarray(img.resize((w, 64)), np.float32)
+
+    ref = small(loop[0])
+    best_k = min(range(lo, n), key=lambda k: np.abs(small(loop[k]) - ref).mean())
+    if best_k >= n - 1:
+        return list(frames)          # 最佳匹配即自然末帧，裁尾无益（尾部无真实重复帧）
+    return list(frames[:ring_entry + best_k])
 
 
 def extract_frames(video: Path, fps: int, out_dir: Path) -> list:
@@ -226,10 +274,23 @@ def process(video, name: str, fps: int, kind: str, height: int,
         frames = [chroma_key_bg(rgb, estimate_bg(rgb)) for rgb in rgbs]
     frames = [keep_largest_component(fr) for fr in frames]
     if anchor_mode == "per-frame":
-        frames = align_frames_per_frame(frames)
+        frames, anchor_x = align_frames_per_frame(frames)
+        src_h = frames[0].shape[0]
+        frames = scale_frames(frames, height)
+        anchor_x = round(anchor_x * height / src_h)   # 公共脚部锚点随缩放换算
     else:
         frames = crop_frames(frames, union_bbox(frames))
-    frames = scale_frames(frames, height)
+        frames = scale_frames(frames, height)
+        anchor_x = None                               # ring 裁剪后再算，避免去尾帧污染池化统计
+    if kind == "ring":
+        before = len(frames)
+        frames = trim_ring_seam(frames, ring_entry)
+        print(f"[ok] ring 缝合裁剪: 去尾 {before - len(frames)} 帧, 环长 {len(frames) - ring_entry}")
+    if anchor_x is None:
+        # 坐姿剪辑（union 模式）用 0.10 窄条（纯爪部触地带）：实测 0.18 条带
+        # 会被贴地扫动的尾巴污染（idle_sit 逐帧质心漂 ±14px），而 0.10 条带
+        # 全帧稳定 ±0.8px，且 idle↔ring 按此锚点叠加残差接近 0（闪跳消除）。
+        anchor_x = foot_anchor_x(frames, bottom_frac=0.10)
     clip_dir = assets_root / name
     if clip_dir.exists():
         shutil.rmtree(clip_dir)
@@ -241,7 +302,7 @@ def process(video, name: str, fps: int, kind: str, height: int,
     manifest = json.loads(mpath.read_text("utf-8")) if mpath.exists() else {"clips": {}}
     manifest["clips"][name] = {"dir": name, "frames": len(frames), "fps": fps,
                                "kind": kind, "ring_entry": ring_entry, "facing": facing,
-                               "size": [w, h], "anchor": [w // 2, h]}
+                               "size": [w, h], "anchor": [anchor_x, h]}
     tmp = mpath.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
     tmp.replace(mpath)

@@ -12,7 +12,7 @@ class HeadFollow:
     def __init__(self, total_frames: int, entry_frames: int,
                  deadzone: float = 80.0, idle_timeout: float = 10.0,
                  track_speed_deg: float = 240.0, entry_fps: float = 24.0,
-                 down_clamp_deg: float = 55.0):
+                 down_clamp_deg: float = 55.0, engage_radius: float = 10000.0):
         assert total_frames > entry_frames > 0, "需要 total_frames > entry_frames > 0"
         self.entry = entry_frames
         self.loop = total_frames - entry_frames
@@ -21,6 +21,7 @@ class HeadFollow:
         self.track_speed = track_speed_deg
         self.entry_fps = entry_fps
         self.down_clamp = down_clamp_deg
+        self.engage_radius = engage_radius   # 鼠标进入头部周围此半径才触发跟随
         self.reset()
 
     def reset(self):
@@ -54,12 +55,15 @@ class HeadFollow:
                       or abs(mouse[1] - self.last_mouse[1]) > 2))
         self.still_time = 0.0 if moved else self.still_time + dt
         self.last_mouse = mouse
+        dist = math.hypot(mouse[0] - head[0], mouse[1] - head[1])
 
         if self.phase == OFF:
-            if moved:
+            if moved and dist <= self.engage_radius:
                 self.phase = ENTERING
             return 0
-        if self.phase == EXITING and moved:
+        if self.phase in (ENTERING, TRACKING) and dist > self.engage_radius * 1.25:
+            self.phase = EXITING             # 滞回：超出 1.25 倍半径才优雅回正，避免边界抖动
+        if self.phase == EXITING and moved and dist <= self.engage_radius:
             self.phase = TRACKING if self.entry_pos >= self.entry else ENTERING
         if self.phase == ENTERING:
             self.entry_pos = min(self.entry_pos + self.entry_fps * dt, self.entry)
@@ -72,7 +76,7 @@ class HeadFollow:
             if self.still_time >= self.idle_timeout:
                 self.phase = EXITING
                 return self._ring_frame()
-            if math.hypot(mouse[0] - head[0], mouse[1] - head[1]) >= self.deadzone:
+            if dist >= self.deadzone:
                 self._slide_towards(self.target_loop_pos(self.clamp_angle(self.mouse_angle(head, mouse))), dt)
             return self._ring_frame()
         # EXITING：先沿环最短弧滑回最左（loop_pos→0），再倒放入环段回正面

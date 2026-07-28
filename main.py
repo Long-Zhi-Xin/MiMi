@@ -43,7 +43,8 @@ def main():
     behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=disp)
     follow = HeadFollow(total_frames=ring.frames, entry_frames=ring.ring_entry,
                         deadzone=config.DEADZONE_PX, idle_timeout=config.IDLE_TIMEOUT_S,
-                        entry_fps=ring.fps, down_clamp_deg=config.DOWN_CLAMP_DEG)
+                        entry_fps=ring.fps, down_clamp_deg=config.DOWN_CLAMP_DEG,
+                        engage_radius=config.ENGAGE_RADIUS_PX)
     win = PetWindow(disp, scale=S)
 
     def place(clip):

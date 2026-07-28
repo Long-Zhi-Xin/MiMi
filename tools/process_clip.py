@@ -84,7 +84,7 @@ def ai_matte_frames(rgb_frames: list, model: str = "u2net") -> list:
 
 def rescue_thin_parts(frames_rgb: list, mattes: list, bg: np.ndarray,
                       threshold: float = 0.12, dilate: int = 10,
-                      opaque_thresh: int = 128) -> list:
+                      opaque_thresh: int = 128, propagate_thresh: int = 64) -> list:
     """AI 抠图细部找回：u2net 会整段漏掉蓬松细尾巴（RGB 里有尾巴、alpha 没有），
     且可能连续漏几十帧，时域邻帧填补救不回。对策（实验对比 alpha_matting /
     isnet / 多种色键后的胜者）：在"全片 AI 不透明掩膜并集膨胀 dilate 次"的
@@ -92,17 +92,28 @@ def rescue_thin_parts(frames_rgb: list, mattes: list, bg: np.ndarray,
     非绿像素捞回：alpha = max(ai_alpha, key_alpha * zone)。区外的地面阴影
     不受影响；区内阴影仍偏绿、被色键排除。rembg 在透明处把 RGB 清零，故
     被捞回像素的 RGB 取色键输出（原帧 despill 后）。背景不够绿（绿度 <
-    threshold，色键无法分辨前景）时原样返回。返回新列表，不修改输入。"""
+    threshold，色键无法分辨前景）时原样返回。返回新列表，不修改输入。
+
+    实测 u2net 可能全片漏检整段尾巴（idle_sit 里 AI 右缘比色键短 ~120px，
+    任意帧尾尖都不在并集 zone 内，膨胀 10 次的 ~10px 够不着）。对策：把
+    初始 zone 沿“色键实心前景 (key_alpha>=propagate_thresh) 全片并集”做
+    形态学传播（迭代 zone 膨胀的不动点），与主体相连的尾巴整段并入 zone；
+    阴影偏绿、alpha 低于门槛不参与传播，与主体不相连的碎块也传不到。"""
     if float(bg[1] - max(bg[0], bg[2])) < threshold:
         return [m.copy() for m in mattes]
-    union = None
-    for m in mattes:
+    union, solid = None, None
+    keyed_frames = []
+    for rgb, m in zip(frames_rgb, mattes):
+        keyed = chroma_key(rgb, threshold=threshold)
+        keyed_frames.append(keyed)
         opq = m[..., 3] >= opaque_thresh
         union = opq if union is None else (union | opq)
+        s = keyed[..., 3] >= propagate_thresh
+        solid = s if solid is None else (solid | s)
     zone = ndimage.binary_dilation(union, iterations=dilate)
+    zone = ndimage.binary_propagation(zone, mask=zone | solid)  # 沿尾巴传播到尾尖
     out = []
-    for rgb, matte in zip(frames_rgb, mattes):
-        keyed = chroma_key(rgb, threshold=threshold)
+    for keyed, matte in zip(keyed_frames, mattes):
         rescue_a = np.where(zone, keyed[..., 3], 0)
         fr = matte.copy()
         take = rescue_a > matte[..., 3]           # 仅被捞回处换 RGB（AI 透明处 RGB 已被清零）

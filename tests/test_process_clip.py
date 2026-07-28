@@ -301,6 +301,16 @@ def test_rescue_thin_parts_uses_union_zone_across_frames():
     assert out[1][30:44, 30:38, 3].min() == 255         # 靠并集 zone 捞回整段尾巴
 
 
+def test_rescue_thin_parts_propagates_zone_along_tail_beyond_dilation():
+    # u2net 全片漏检整段尾巴：尾尖远超初始 zone（膨胀 10）的范围，
+    # 靠沿色键实心前景的形态学传播把 zone 延伸到尾尖才能捞回
+    rgb, matte, bg = _rescue_fixture()
+    rgb[30:44, 5:38] = FUR                              # 长尾巴到 x=5，超出 zone 边界 x=30 达 25px
+    out = rescue_thin_parts([rgb], [matte], bg)[0]
+    assert out[30:44, 5:20, 3].min() == 255             # 初始 zone 外 15px+ 的尾段也被捞回
+    assert out[70:78, 100:118, 3].max() == 0            # 不相连的阴影传不到，仍透明
+
+
 def test_rescue_thin_parts_noop_when_bg_not_green():
     rgb = np.full((40, 40, 3), (90, 90, 95), np.uint8)  # 灰色背景，色键失效
     matte = np.zeros((40, 40, 4), np.uint8)

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -11,10 +12,13 @@ from tools.process_clip import chroma_key, union_bbox, crop_frames, scale_frames
 from tools.process_clip import estimate_bg, chroma_key_bg
 from tools.process_clip import keep_largest_component
 from tools.process_clip import align_frames_per_frame
+from tools.process_clip import ai_matte_frames
 from tools.process_clip import process
 
 requires_ffmpeg = pytest.mark.skipif(
     shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+requires_rembg = pytest.mark.skipif(
+    importlib.util.find_spec("rembg") is None, reason="rembg not installed")
 
 
 def test_pure_green_becomes_transparent():
@@ -210,6 +214,21 @@ def _make_green_video(tmp: Path) -> Path:
                     "-i", str(src / "%03d.png"), "-pix_fmt", "yuv420p", str(video)],
                    check=True)
     return video
+
+
+# ---------- Feature 4: rembg AI 抠图兜底 ----------
+
+
+@requires_rembg
+def test_ai_matte_frames_returns_rgba_with_subject():
+    img = Image.new("RGB", (160, 120), (0, 255, 0))
+    ImageDraw.Draw(img).ellipse([40, 30, 120, 90], fill=(120, 90, 60))
+    out = ai_matte_frames([np.asarray(img)])
+    assert len(out) == 1
+    fr = out[0]
+    assert fr.shape == (120, 160, 4) and fr.dtype == np.uint8
+    assert (fr[..., 3] > 200).any()      # 有不透明主体
+    assert (fr[..., 3] < 30).any()       # 背景被抠掉
 
 
 @requires_ffmpeg

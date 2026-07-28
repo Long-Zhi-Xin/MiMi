@@ -8,11 +8,11 @@
       "ring_entry": 55,
       "facing": "front",
       "size": [
-        499,
+        494,
         500
       ],
       "anchor": [
-        249,
+        247,
         500
       ]
     },
@@ -24,11 +24,11 @@
       "ring_entry": 0,
       "facing": "front",
       "size": [
-        517,
+        445,
         500
       ],
       "anchor": [
-        258,
+        222,
         500
       ]
     },
@@ -40,11 +40,11 @@
       "ring_entry": 0,
       "facing": "left",
       "size": [
-        734,
+        710,
         500
       ],
       "anchor": [
-        367,
+        355,
         500
       ]
     },
@@ -56,11 +56,11 @@
       "ring_entry": 0,
       "facing": "right",
       "size": [
-        651,
+        687,
         500
       ],
       "anchor": [
-        325,
+        343,
         500
       ]
     },
@@ -72,11 +72,11 @@
       "ring_entry": 8,
       "facing": "front",
       "size": [
-        516,
+        464,
         500
       ],
       "anchor": [
-        258,
+        232,
         500
       ]
     }

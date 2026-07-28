@@ -3,3 +3,5 @@ numpy>=1.26
 scipy>=1.11
 Pillow>=10.0
 pytest>=8.0
+rembg>=2.0
+onnxruntime>=1.17

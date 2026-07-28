@@ -69,6 +69,19 @@ def chroma_key_bg(rgb: np.ndarray, bg: np.ndarray, lo: float = 0.028, hi: float 
     return np.round(rgba * 255).astype(np.uint8)
 
 
+def ai_matte_frames(rgb_frames: list, model: str = "u2net") -> list:
+    """rembg AI 抠图逐帧兜底：输入 RGB uint8 帧列表，输出 RGBA uint8 帧列表。
+    惰性导入 rembg（未安装时模块仍可导入）；session 只建一次，逐帧复用。"""
+    from rembg import new_session, remove  # 惰性导入，避免硬依赖
+    session = new_session(model)
+    out = []
+    for rgb in rgb_frames:
+        img = Image.fromarray(rgb, "RGB")
+        rgba = remove(img, session=session, only_mask=False)
+        out.append(np.asarray(rgba.convert("RGBA"), np.uint8).copy())
+    return out
+
+
 def keep_largest_component(rgba: np.ndarray, alpha_thresh: int = 8) -> np.ndarray:
     """只保留最大不透明连通域（猫），其余（如水印文字）alpha 清零。无不透明像素时原样返回。"""
     labels, n = ndimage.label(rgba[..., 3] > alpha_thresh)
@@ -149,7 +162,10 @@ def process(video, name: str, fps: int, kind: str, height: int,
     with tempfile.TemporaryDirectory() as td:
         paths = extract_frames(video, fps, Path(td))
         rgbs = [np.asarray(Image.open(p).convert("RGB")) for p in paths]
-    if key_mode == "legacy":
+    if key_mode == "ai":
+        # AI 抠图兜底：不依赖背景色估计，走 rembg 逐帧分割
+        frames = ai_matte_frames(rgbs)
+    elif key_mode == "legacy":
         frames = [chroma_key(rgb) for rgb in rgbs]
     else:
         # 真实素材背景亮度会随时间漂移，逐帧估计背景色
@@ -189,8 +205,8 @@ def main():
     p.add_argument("--facing", choices=["front", "left", "right"], default="front")
     p.add_argument("--anchor", choices=["union", "per-frame"], default="union",
                    help="裁剪对齐方式：union=并集包围盒，per-frame=逐帧脚底锚点")
-    p.add_argument("--key", choices=["bg", "legacy"], default="bg",
-                   help="抠图方式：bg=自动背景色，legacy=纯绿 greenness")
+    p.add_argument("--key", choices=["bg", "legacy", "ai"], default="bg",
+                   help="抠图方式：bg=自动背景色，legacy=纯绿 greenness，ai=rembg 逐帧兜底")
     p.add_argument("--out", default="assets", help="素材库根目录")
     a = p.parse_args()
     process(a.video, a.name, a.fps, a.kind, a.height, a.ring_entry, a.facing, a.out,

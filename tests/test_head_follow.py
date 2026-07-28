@@ -179,17 +179,122 @@ def test_high_elevation_uses_ring_band():
     assert hf.band == "ring"
 
 
-def test_band_switch_goes_through_front():
+def test_band_switch_hands_off_at_shared_pose():
+    # 水平带跟踪中突然高仰角：经最近共同姿态平滑交棒到环带，不再绕行回正
     hf = _hf2()
     for i in range(60):
-        hf.tick(0.05, (0, 0), (400 + i, -20))           # 先水平带
-    assert hf.band == "h"
-    phases = set()
-    for i in range(200):
-        hf.tick(0.05, (0, 0), (100 + (i % 3), -500))    # 突然高仰角
-        phases.add(hf.phase)
+        hf.tick(0.05, (0, 0), (400 + i * 3, -20))       # 先水平带
+    assert hf.band == "h" and hf.phase == "tracking"
+    log = [(hf.band, hf.phase, int(hf.h_pos))]          # 哨兵：切换前状态（首 tick 即可能交棒）
+    for i in range(100):
+        f = hf.tick(0.05, (0, 0), (100 + (i % 2) * 5, -500))   # 突然高仰角，持续在动
+        log.append((hf.band, hf.phase, f))
     assert hf.band == "ring"
-    assert "exiting" in phases                          # 经过退出（回正）再换带
+    assert all(p != "exiting" for _, p, _ in log)       # 无需退出回正
+    # 同带内逐 tick 帧跳幅有界：≤ max(滑动步长*2, 8)
+    for (b0, _, f0), (b1, _, f1) in zip(log, log[1:]):
+        if b0 == b1:
+            assert abs(f1 - f0) <= 8
+    # 交棒 tick：环带侧位置必为共同姿态 0 或 loop/2，帧号对应 entry+0 / entry+loop/2
+    swaps = [i for i in range(1, len(log)) if log[i][0] != log[i - 1][0]]
+    assert len(swaps) == 1
+    swap_frame = log[swaps[0]][2]
+    assert swap_frame in (hf.entry, hf.entry + hf.loop // 2)
+
+
+def test_switch_cancel_when_mouse_returns():
+    # 失配开始交棒，未到达共同姿态前鼠标回到水平区 → 取消交棒，留在水平带继续跟踪
+    hf = _hf2()
+    for i in range(30):
+        hf.tick(0.05, (0, 0), (150 + (i % 2) * 4, -10))  # 中偏右：h_pos 落在两共同姿态之间
+    assert hf.band == "h" and hf.phase == "tracking"
+    assert hf.h_left < hf.h_pos < hf.h_right
+    for i in range(2):                                   # 高仰角 2 tick：交棒开始但未到达
+        hf.tick(0.05, (0, 0), (150 + (i % 2) * 4, -500))
+    assert hf.band == "h" and hf._switch_target is not None
+    for i in range(20):                                  # 鼠标回到水平区
+        hf.tick(0.05, (0, 0), (150 + (i % 2) * 4, -10))
+    assert hf.band == "h" and hf.phase == "tracking"
+    assert hf._switch_target is None
+
+
+def test_entering_switch_is_proportional():
+    # ENTERING 中失配 → 入场进度按段长比例换算直接换带，不回到 off
+    import pytest
+    hf = _hf2()
+    hf.tick(0.05, (0, 0), (400, -20))                    # 首帧只记录位置
+    for i in range(4):                                   # 低仰角入场（h 带）
+        hf.tick(0.05, (0, 0), (400 + ((i + 1) % 2) * 5, -20))
+    assert hf.band == "h" and hf.phase == "entering"
+    e_before = hf.entry_pos
+    assert 0 < e_before < hf.h_left
+    hf.tick(0.05, (0, 0), (400, -500))                   # 入场中突变高仰角
+    assert hf.band == "ring"
+    assert hf.phase == "entering"                        # 未重置到 off
+    # 换算后再按环带入场速度推进了一步
+    assert hf.entry_pos == pytest.approx(e_before * hf.entry / hf.h_left + hf.entry_fps * 0.05)
+
+
+def test_band_dwell_suppresses_flapping():
+    # 仰角逐 tick 跨边界振荡 → 每个 dwell 窗口至多换带 1 次，且帧从不倒回入场段
+    hf = _hf2(band_dwell_s=0.8)
+    for i in range(30):
+        hf.tick(0.05, (0, 0), (400 + i * 3, -20))
+    assert hf.band == "h" and hf.phase == "tracking"
+    log = []                                             # (band, phase, frame)
+    for i in range(200):
+        y = -20 if i % 2 else -400                       # 逐 tick 在 3°/53° 之间振荡
+        f = hf.tick(0.05, (0, 0), (300, y))
+        log.append((hf.band, hf.phase, f))
+    assert all(p == "tracking" for _, p, _ in log)       # 从不退出回正
+    assert all(f >= hf.entry for _, _, f in log)         # 帧不倒回入场段（不朝正面回退）
+    swaps = [i for i in range(1, len(log)) if log[i][0] != log[i - 1][0]]
+    dwell_ticks = int(0.8 / 0.05)                        # =16
+    assert all(b - a >= dwell_ticks for a, b in zip(swaps, swaps[1:]))
+
+
+def test_upper_right_no_stall():
+    # 复现右上区卡顿：真实参数，鼠标沿头部周围 250px 圆弧 180°→顶→右上 35° 扫过
+    import math
+    hf = HeadFollow(total_frames=239, entry_frames=53, deadzone=80,
+                    engage_radius=10000, h_total=193, h_left=84, h_right=146)
+    HEAD, R, DT = (0.0, 0.0), 250.0, 0.033
+    step = math.degrees(2.0 / R)                         # 2px/tick 弧步
+    ticks = []                                           # (band, frame, mouse)
+    a = 180.0
+    while a > 35.0:
+        a -= step
+        m = (R * math.cos(math.radians(a)), -R * math.sin(math.radians(a)))
+        f = hf.tick(DT, HEAD, m)
+        ticks.append((hf.band, f, m))
+    for k in range(90):                                  # 到达右上后小幅抖动保持“在动”
+        a2 = 35.0 + (0.3 if k % 2 else -0.3)
+        m = (R * math.cos(math.radians(a2)), -R * math.sin(math.radians(a2)))
+        f = hf.tick(DT, HEAD, m)
+        ticks.append((hf.band, f, m))
+
+    def dist_to_target(band, frame, mouse):
+        """当前帧到活动带实时目标帧的距离（环带取最短弧）"""
+        if band == "h":
+            t = 0.5 + max(-0.5, min(0.5, mouse[0] / (8 * hf.deadzone)))
+            return abs(frame - (hf.h_left + t * (hf.h_right - hf.h_left)))
+        tgt = hf.entry + hf.target_loop_pos(hf.clamp_angle(hf.mouse_angle(HEAD, mouse)))
+        d = abs(tgt - frame)
+        return min(d, hf.loop - d)
+    worst = run = 0
+    prev = None
+    for band, f, m in ticks:
+        d = dist_to_target(band, f, m)
+        if prev is not None and band == prev[0] and d > prev[1] + 1e-6:
+            run += 1
+            worst = max(worst, run)
+        else:
+            run = 0
+        prev = (band, d)
+    assert worst <= 15                                   # 无多秒级背离目标的回退/卡顿
+    band, f, m = ticks[-1]
+    assert band == "ring" and hf.phase == "tracking"
+    assert dist_to_target(band, f, m) <= 3               # 最终停在目标帧附近
 
 
 def test_no_h_band_configured_always_ring():

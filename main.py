@@ -68,7 +68,8 @@ def main():
                         h_total=gaze_h.frames if has_h else 0,
                         h_left=gaze_h.h_left if has_h else 0,
                         h_right=gaze_h.h_right if has_h else 0,
-                        elev_band_deg=config.ELEV_BAND_DEG)
+                        elev_band_deg=config.ELEV_BAND_DEG,
+                        band_dwell_s=config.BAND_DWELL_S)
     win = PetWindow(ui["disp"], scale=ui["S"])
 
     def place(clip):

@@ -36,10 +36,13 @@ class PetWindow(QWidget):
         if self._pixmap is None:
             return
         img = self._pixmap.toImage()
-        sx = img.width() / max(self.width(), 1)
-        sy = img.height() / max(self.height(), 1)
-        px = int(ev.position().x() * sx)
-        py = int(ev.position().y() * sy)
+        if img.width() == 0 or img.height() == 0:
+            return
+        s = min(self.width() / img.width(), self.height() / img.height())
+        if s <= 0:
+            return
+        px = int(ev.position().x() / s)
+        py = int(ev.position().y() / s)
         if 0 <= px < img.width() and 0 <= py < img.height() \
                 and img.pixelColor(px, py).alpha() > 16:
             self.clicked.emit()   # 透明区域不响应

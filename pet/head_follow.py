@@ -12,6 +12,7 @@ class HeadFollow:
     def __init__(self, total_frames: int, entry_frames: int,
                  deadzone: float = 80.0, idle_timeout: float = 10.0,
                  track_speed_deg: float = 240.0, entry_fps: float = 24.0):
+        assert total_frames > entry_frames > 0, "需要 total_frames > entry_frames > 0"
         self.entry = entry_frames
         self.loop = total_frames - entry_frames
         self.deadzone = deadzone
@@ -37,14 +38,14 @@ class HeadFollow:
 
     def tick(self, dt: float, head, mouse) -> int:
         """推进一帧，返回 ring 素材全局帧号。phase==off 时返回值无意义（调用方切待机动画）。"""
-        moved = (self.last_mouse is None
-                 or abs(mouse[0] - self.last_mouse[0]) > 2
-                 or abs(mouse[1] - self.last_mouse[1]) > 2)
+        moved = (self.last_mouse is not None
+                 and (abs(mouse[0] - self.last_mouse[0]) > 2
+                      or abs(mouse[1] - self.last_mouse[1]) > 2))
         self.still_time = 0.0 if moved else self.still_time + dt
         self.last_mouse = mouse
 
         if self.phase == OFF:
-            if moved and self.last_mouse is not None:
+            if moved:
                 self.phase = ENTERING
             return 0
         if self.phase == EXITING and moved:

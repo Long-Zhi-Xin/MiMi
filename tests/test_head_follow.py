@@ -23,7 +23,9 @@ def test_target_loop_pos_quadrants():
 
 def test_enter_then_track():
     hf = _hf()
-    hf.tick(0.05, (0, 0), (500, 0))
+    hf.tick(0.05, (0, 0), (500, 0))         # 首帧仅记录鼠标位置，不触发
+    assert hf.phase == "off"
+    hf.tick(0.05, (0, 0), (450, -40))       # 鼠标动了才进入
     assert hf.phase == "entering"
     idx = 0
     for i in range(30):                     # 每次移动鼠标保持"活跃"
@@ -43,7 +45,9 @@ def test_deadzone_holds_pose():
 
 def test_idle_timeout_exits_to_off():
     hf = _hf(idle_timeout=0.2)
-    hf.tick(0.05, (0, 0), (500, 0))
+    for i in range(30):                     # 先移动进入跟踪
+        hf.tick(0.05, (0, 0), (500, -i * 5))
+    assert hf.phase == "tracking"
     for _ in range(200):                    # 鼠标保持不动
         hf.tick(0.05, (0, 0), (500, 0))
     assert hf.phase == "off"
@@ -58,3 +62,10 @@ def test_mouse_move_during_exit_resumes_tracking():
     assert hf.phase in ("exiting", "off")
     hf.tick(0.05, (0, 0), (200, -300))      # 鼠标又动了
     assert hf.phase in ("tracking", "entering")
+
+
+def test_stationary_mouse_never_activates():
+    hf = _hf()
+    for _ in range(100):
+        hf.tick(0.05, (0, 0), (500, 0))
+    assert hf.phase == "off"

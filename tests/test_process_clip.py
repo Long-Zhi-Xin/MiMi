@@ -8,6 +8,9 @@ import pytest
 from PIL import Image, ImageDraw
 
 from tools.process_clip import chroma_key, union_bbox, crop_frames, scale_frames
+from tools.process_clip import estimate_bg, chroma_key_bg
+from tools.process_clip import keep_largest_component
+from tools.process_clip import align_frames_per_frame
 from tools.process_clip import process
 
 requires_ffmpeg = pytest.mark.skipif(
@@ -40,6 +43,65 @@ def test_edge_pixel_gets_partial_alpha():
     assert 0 < out[0, 0, 3] < 255
 
 
+# ---------- Feature 1: 自动背景色抠图 ----------
+
+BG = (100, 160, 90)  # 真实素材的暗绿背景
+
+
+def test_estimate_bg_samples_border_median():
+    img = np.full((60, 80, 3), BG, np.uint8)
+    img[20:40, 20:60] = (200, 50, 50)  # 中心前景不应影响估计
+    bg = estimate_bg(img)
+    assert bg.shape == (3,)
+    assert np.allclose(bg, np.array(BG, np.float32) / 255.0, atol=0.02)
+
+
+def test_chroma_key_bg_bg_pixel_transparent():
+    img = np.full((2, 2, 3), BG, np.uint8)
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert out.shape == (2, 2, 4)
+    assert out[..., 3].max() == 0
+
+
+def test_chroma_key_bg_cat_pixel_opaque():
+    img = np.full((2, 2, 3), (120, 90, 60), np.uint8)  # 棕色猫毛
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert out[..., 3].min() == 255
+
+
+def test_chroma_key_bg_mixed_pixel_partial_alpha():
+    cat = np.array((120, 90, 60), np.float32)
+    mix = ((cat + np.array(BG, np.float32)) / 2).astype(np.uint8)  # 50% 混合边缘
+    img = np.full((1, 1, 3), mix, np.uint8)
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert 0 < out[0, 0, 3] < 255
+
+
+def test_chroma_key_bg_despill_suppresses_green_cast():
+    img = np.full((1, 1, 3), (100, 200, 100), np.uint8)  # 偏绿毛边
+    out = chroma_key_bg(img, np.array(BG, np.float32) / 255.0)
+    assert out[0, 0, 1] <= max(out[0, 0, 0], out[0, 0, 2]) + 30
+
+
+# ---------- Feature 2: 最大连通域去水印 ----------
+
+
+def test_keep_largest_component_removes_watermark_blob():
+    img = np.zeros((80, 100, 4), np.uint8)
+    img[10:30, 10:30] = (120, 90, 60, 255)   # 猫：20x20
+    img[60:63, 80:83] = (240, 240, 240, 255)  # 水印：远处 3x3
+    out = keep_largest_component(img)
+    assert out[60:63, 80:83, 3].max() == 0                      # 水印被清零
+    assert np.array_equal(out[10:30, 10:30], img[10:30, 10:30])  # 猫不变
+    assert img[60, 80, 3] == 255                                 # 不修改输入
+
+
+def test_keep_largest_component_fully_transparent_unchanged():
+    img = np.zeros((10, 10, 4), np.uint8)
+    out = keep_largest_component(img)
+    assert np.array_equal(out, img)
+
+
 def _blob(x, y, w=100, h=80):
     fr = np.zeros((h, w, 4), np.uint8)
     fr[y:y + 10, x:x + 10, 3] = 255
@@ -69,6 +131,33 @@ def test_scale_frames_keeps_ratio():
 def test_union_bbox_margin_clamped_both_sides():
     l, t, r, b = union_bbox([_blob(90, 70)], margin=8)  # blob spans to x=99, y=79
     assert (r, b) == (100, 80)
+
+
+# ---------- Feature 3: 逐帧锚点对齐 ----------
+
+
+def test_align_frames_per_frame_removes_traversal():
+    frames = [_blob(10, 30), _blob(60, 30)]  # 同尺寸方块，x 位移不同
+    out = align_frames_per_frame(frames, margin=4)
+    assert out[0].shape == out[1].shape
+    assert np.array_equal(out[0][..., 3], out[1][..., 3])  # 位置一致，横移被消除
+    H, W = out[0].shape[:2]
+    ys, xs = np.nonzero(out[0][..., 3] > 8)
+    assert abs(xs.mean() - (W - 1) / 2) <= 1               # 底边居中
+    assert ys.max() == H - 1 - 4                           # 贴底（保留 margin）
+
+
+@requires_ffmpeg
+def test_process_per_frame_anchor_stabilizes_centroid(tmp_path):
+    video = _make_green_video(tmp_path)  # 椭圆逐帧右移
+    root = tmp_path / "assets"
+    process(video, name="walk_pf", fps=12, kind="loop", height=60,
+            ring_entry=0, facing="left", assets_root=root, anchor_mode="per-frame")
+    paths = sorted((root / "walk_pf").glob("frame_*.png"))
+    frames = [np.asarray(Image.open(p)) for p in paths]
+    assert len({f.shape for f in frames}) == 1             # 尺寸统一
+    cxs = [np.nonzero(f[..., 3] > 8)[1].mean() for f in frames]
+    assert max(cxs) - min(cxs) <= 2                        # 质心 x 基本不动
 
 
 def _make_green_video(tmp: Path) -> Path:

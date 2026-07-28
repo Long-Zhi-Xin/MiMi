@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from scipy import ndimage
 
 
 def chroma_key(rgb: np.ndarray, threshold: float = 0.30, despill: float = 0.9) -> np.ndarray:
@@ -19,6 +20,41 @@ def chroma_key(rgb: np.ndarray, threshold: float = 0.30, despill: float = 0.9) -
     g2 = g - np.clip(greenness, 0.0, None) * despill      # despill
     rgba = np.stack([r, g2, b, alpha], axis=-1)
     return np.round(rgba * 255).astype(np.uint8)
+
+
+def estimate_bg(rgb: np.ndarray, border: int = 12) -> np.ndarray:
+    """采样四边 border 像素的中位数颜色作为背景色（float32 0..1，shape (3,)）"""
+    strips = np.concatenate([
+        rgb[:border].reshape(-1, 3), rgb[-border:].reshape(-1, 3),
+        rgb[:, :border].reshape(-1, 3), rgb[:, -border:].reshape(-1, 3)],
+        axis=0)
+    return (np.median(strips, axis=0) / 255.0).astype(np.float32)
+
+
+def chroma_key_bg(rgb: np.ndarray, bg: np.ndarray, lo: float = 0.10, hi: float = 0.30,
+                  despill: float = 0.9) -> np.ndarray:
+    """基于与背景色的欧氏色距抠图：dist<=lo 全透明，>=hi 全不透明，中间线性过渡。
+    仍做绿色溢出抑制（despill，同 chroma_key 的 greenness 逻辑）。返回 RGBA uint8。"""
+    f = rgb.astype(np.float32) / 255.0
+    dist = np.sqrt(((f - bg.astype(np.float32)) ** 2).sum(axis=-1))
+    alpha = np.clip((dist - lo) / (hi - lo), 0.0, 1.0)
+    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+    greenness = g - np.maximum(r, b)                      # >0 越绿
+    g2 = g - np.clip(greenness, 0.0, None) * despill      # despill
+    rgba = np.stack([r, g2, b, alpha], axis=-1)
+    return np.round(rgba * 255).astype(np.uint8)
+
+
+def keep_largest_component(rgba: np.ndarray, alpha_thresh: int = 8) -> np.ndarray:
+    """只保留最大不透明连通域（猫），其余（如水印文字）alpha 清零。无不透明像素时原样返回。"""
+    labels, n = ndimage.label(rgba[..., 3] > alpha_thresh)
+    if n == 0:
+        return rgba.copy()
+    counts = np.bincount(labels.ravel())
+    counts[0] = 0                                         # 背景不参与
+    out = rgba.copy()
+    out[..., 3] = np.where(labels == counts.argmax(), rgba[..., 3], 0)
+    return out
 
 
 def union_bbox(frames: list, alpha_thresh: int = 8, margin: int = 8) -> tuple:
@@ -42,6 +78,23 @@ def crop_frames(frames: list, bbox: tuple) -> list:
     return [fr[t:b, l:r] for fr in frames]
 
 
+def align_frames_per_frame(frames: list, alpha_thresh: int = 8, margin: int = 8) -> list:
+    """逐帧裁剪各自 bbox 后，以“脚底中心”（bbox 底边中点）对齐到统一画布：
+    画布宽=各帧裁剪宽最大值，高=各帧裁剪高最大值；每帧贴到底边居中位置。
+    返回同尺寸 RGBA 帧列表。"""
+    cropped = [crop_frames([fr], union_bbox([fr], alpha_thresh, margin))[0] for fr in frames]
+    W = max(c.shape[1] for c in cropped)
+    H = max(c.shape[0] for c in cropped)
+    out = []
+    for c in cropped:
+        h, w = c.shape[:2]
+        canvas = np.zeros((H, W, 4), np.uint8)
+        x, y = (W - w) // 2, H - h
+        canvas[y:y + h, x:x + w] = c
+        out.append(canvas)
+    return out
+
+
 def scale_frames(frames: list, target_h: int) -> list:
     out = []
     for fr in frames:
@@ -59,12 +112,22 @@ def extract_frames(video: Path, fps: int, out_dir: Path) -> list:
 
 
 def process(video, name: str, fps: int, kind: str, height: int,
-            ring_entry: int, facing: str, assets_root) -> None:
+            ring_entry: int, facing: str, assets_root,
+            anchor_mode: str = "union", key_mode: str = "bg") -> None:
     video, assets_root = Path(video), Path(assets_root)
     with tempfile.TemporaryDirectory() as td:
         paths = extract_frames(video, fps, Path(td))
-        frames = [chroma_key(np.asarray(Image.open(p).convert("RGB"))) for p in paths]
-    frames = crop_frames(frames, union_bbox(frames))
+        rgbs = [np.asarray(Image.open(p).convert("RGB")) for p in paths]
+    if key_mode == "legacy":
+        frames = [chroma_key(rgb) for rgb in rgbs]
+    else:
+        # 真实素材背景亮度会随时间漂移，逐帧估计背景色
+        frames = [chroma_key_bg(rgb, estimate_bg(rgb)) for rgb in rgbs]
+    frames = [keep_largest_component(fr) for fr in frames]
+    if anchor_mode == "per-frame":
+        frames = align_frames_per_frame(frames)
+    else:
+        frames = crop_frames(frames, union_bbox(frames))
     frames = scale_frames(frames, height)
     clip_dir = assets_root / name
     if clip_dir.exists():
@@ -93,9 +156,14 @@ def main():
     p.add_argument("--height", type=int, default=500, help="输出高度像素")
     p.add_argument("--ring-entry", type=int, default=0, help="ring 素材的入环段帧数")
     p.add_argument("--facing", choices=["front", "left", "right"], default="front")
+    p.add_argument("--anchor", choices=["union", "per-frame"], default="union",
+                   help="裁剪对齐方式：union=并集包围盒，per-frame=逐帧脚底锚点")
+    p.add_argument("--key", choices=["bg", "legacy"], default="bg",
+                   help="抠图方式：bg=自动背景色，legacy=纯绿 greenness")
     p.add_argument("--out", default="assets", help="素材库根目录")
     a = p.parse_args()
-    process(a.video, a.name, a.fps, a.kind, a.height, a.ring_entry, a.facing, a.out)
+    process(a.video, a.name, a.fps, a.kind, a.height, a.ring_entry, a.facing, a.out,
+            anchor_mode=a.anchor, key_mode=a.key)
 
 
 if __name__ == "__main__":

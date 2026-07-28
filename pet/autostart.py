@@ -35,6 +35,10 @@ class WinReg:
 
 
 def enable(reg, entry_script) -> None:
+    if getattr(sys, "frozen", False):
+        # 冻结（PyInstaller）时 exe 自身即入口，直接写 exe 路径
+        reg.set(APP_NAME, f'"{Path(sys.executable).resolve()}"')
+        return
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = pyw if pyw.exists() else Path(sys.executable)
     reg.set(APP_NAME, f'"{exe}" "{Path(entry_script).resolve()}"')

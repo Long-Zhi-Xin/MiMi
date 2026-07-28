@@ -22,7 +22,9 @@ from pet.states import Behavior
 from pet.tray import make_tray
 from pet.window import PetWindow
 
-ROOT = Path(__file__).resolve().parent
+# 冻结（PyInstaller）时 config.json / assets/ 放在 exe 同目录
+ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent)
 
 
 def pick_assets_root() -> Path:

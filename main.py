@@ -30,6 +30,9 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     lib = load_library(pick_assets_root())
+    missing = {"ring_gaze", "idle_sit", "walk_left", "walk_right"} - lib.keys()
+    if missing:
+        sys.exit(f"素材缺少剪辑 {sorted(missing)}，请用 tools/process_clip.py 补齐")
     ring, idle = lib["ring_gaze"], lib["idle_sit"]
 
     geo = QGuiApplication.primaryScreen().availableGeometry()

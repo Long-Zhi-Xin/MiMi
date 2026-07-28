@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 def make_tray(parent, icon_path, on_toggle_pause) -> QSystemTrayIcon:
     tray = QSystemTrayIcon(QIcon(str(icon_path)), parent)
-    menu = QMenu()
+    menu = QMenu(parent)
     pause = QAction("暂停", menu, checkable=True)
     pause.toggled.connect(on_toggle_pause)
     quit_ = QAction("退出", menu)

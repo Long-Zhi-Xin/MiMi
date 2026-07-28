@@ -8,7 +8,9 @@ class ConfigStore:
         self.path = Path(path)
         self.data = dict(defaults)
         try:
-            self.data.update(json.loads(self.path.read_text("utf-8")))
+            loaded = json.loads(self.path.read_text("utf-8"))
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
         except (OSError, ValueError):
             pass
 

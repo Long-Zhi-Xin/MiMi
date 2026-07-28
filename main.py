@@ -128,14 +128,23 @@ def main():
         state["paused"] = checked
 
     def on_set_scale(v):
+        old = ui["disp"]
+        new = (round(idle.size[0] * v), round(idle.size[1] * v))
+        # 保持脚底位置不变：pos 是窗口左上角，脚底 = pos + (w/2, h)
+        x, y = behavior.pos
+        x += (old[0] - new[0]) / 2
+        y += old[1] - new[1]
+        x = max(0.0, min(x, geo.width() - new[0]))
+        y = max(0.0, min(y, geo.height() - new[1]))
+        behavior.pos = (x, y)
+        ui["S"], ui["disp"] = v, new
         store.set("display_scale", v)
-        ui["S"] = v
-        ui["disp"] = (round(idle.size[0] * v), round(idle.size[1] * v))
         win.set_scale(v)                 # 清帧缓存，下一 tick 按新档重建
 
     reg = autostart.WinReg()
 
     def on_toggle_autostart(checked):
+        # 注册表写失败时抛 OSError，由 tray 侧包装器回滚勾选状态
         if checked:
             autostart.enable(reg, ROOT / "main.py")
         else:

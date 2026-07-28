@@ -19,3 +19,10 @@ def test_corrupt_file_falls_back(tmp_path):
     p.write_text("{oops", "utf-8")
     cs = ConfigStore(p, defaults={"a": 1})
     assert cs.get("a") == 1
+
+
+def test_non_dict_json_falls_back(tmp_path):
+    p = tmp_path / "config.json"
+    p.write_text("5", "utf-8")
+    cs = ConfigStore(p, defaults={"a": 1})
+    assert cs.get("a") == 1

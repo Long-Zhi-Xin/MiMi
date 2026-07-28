@@ -24,7 +24,17 @@ def make_tray(parent, icon_path, on_toggle_pause, on_set_scale,
 
     auto = QAction("开机自启", menu, checkable=True)
     auto.setChecked(autostart_on)
-    auto.toggled.connect(on_toggle_autostart)
+
+    def _toggle_autostart(checked):
+        try:
+            on_toggle_autostart(checked)
+        except OSError as e:             # 注册表写失败：回滚勾选，blockSignals 防重入
+            print(f"[tray] 开机自启设置失败：{e}")
+            auto.blockSignals(True)
+            auto.setChecked(not checked)
+            auto.blockSignals(False)
+
+    auto.toggled.connect(_toggle_autostart)
     menu.addAction(auto)
 
     menu.addSeparator()

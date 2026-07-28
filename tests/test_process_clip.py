@@ -1,5 +1,12 @@
+import json
+import subprocess
+from pathlib import Path
+
 import numpy as np
+from PIL import Image, ImageDraw
+
 from tools.process_clip import chroma_key, union_bbox, crop_frames, scale_frames
+from tools.process_clip import process
 
 
 def test_pure_green_becomes_transparent():
@@ -52,3 +59,48 @@ def test_crop_frames():
 def test_scale_frames_keeps_ratio():
     out = scale_frames([np.zeros((80, 60, 4), np.uint8)], target_h=40)
     assert out[0].shape == (40, 30, 4)
+
+
+def test_union_bbox_margin_clamped_both_sides():
+    l, t, r, b = union_bbox([_blob(90, 70)], margin=8)  # blob spans to x=99, y=79
+    assert (r, b) == (100, 80)
+
+
+def _make_green_video(tmp: Path) -> Path:
+    src = tmp / "src"
+    src.mkdir()
+    for i in range(12):
+        img = Image.new("RGB", (160, 120), (0, 255, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse([40 + i, 30, 100 + i, 90], fill=(120, 90, 60))
+        img.save(src / f"{i:03d}.png")
+    video = tmp / "clip.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", "12",
+                    "-i", str(src / "%03d.png"), "-pix_fmt", "yuv420p", str(video)],
+                   check=True)
+    return video
+
+
+def test_process_end_to_end(tmp_path):
+    video = _make_green_video(tmp_path)
+    root = tmp_path / "assets"
+    process(video, name="walk_left", fps=12, kind="loop", height=60,
+            ring_entry=0, facing="left", assets_root=root)
+    manifest = json.loads((root / "manifest.json").read_text("utf-8"))
+    m = manifest["clips"]["walk_left"]
+    assert m["kind"] == "loop" and m["facing"] == "left"
+    assert m["frames"] >= 10 and m["size"][1] == 60
+    assert m["anchor"] == [m["size"][0] // 2, m["size"][1]]
+    first = np.asarray(Image.open(root / "walk_left" / "frame_000.png"))
+    assert first.shape[2] == 4
+    assert first[0, 0, 3] < 30          # 角落（原绿幕处）应透明
+    assert (root / "walk_left" / f"frame_{m['frames'] - 1:03d}.png").exists()
+
+
+def test_process_updates_existing_manifest(tmp_path):
+    video = _make_green_video(tmp_path)
+    root = tmp_path / "assets"
+    process(video, "a", 12, "loop", 60, 0, "front", root)
+    process(video, "b", 12, "loop", 60, 0, "front", root)
+    manifest = json.loads((root / "manifest.json").read_text("utf-8"))
+    assert set(manifest["clips"]) == {"a", "b"}

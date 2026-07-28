@@ -2,7 +2,7 @@
 TICK_MS = 33                 # ~30fps
 HEAD_ANCHOR_RATIO = 0.28     # 头部中心 ≈ 窗口顶部往下 28%（跟随原点/死区圆心）
 DEADZONE_PX = 80
-ENGAGE_RADIUS_PX = 320       # 鼠标进入猫头周围此半径才触发跟随（显示像素）
+ENGAGE_RADIUS_PX = 640       # 鼠标进入猫头周围此半径才触发跟随（显示像素；退出为 1.25 倍≈800px）
 IDLE_TIMEOUT_S = 10.0
 DOWN_CLAMP_DEG = 55.0        # 环带低头限制：正下方±55°内夹到边界（低头姿态不自然）
 ELEV_BAND_DEG = 20.0         # 仰角小于此值用水平转头带（仅 H_BAND_ENABLED 时生效）

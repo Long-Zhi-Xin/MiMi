@@ -42,10 +42,16 @@ def main():
     geo = QGuiApplication.primaryScreen().availableGeometry()
     behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=disp,
                         wander=config.WANDER_ENABLED)
+    gaze_h = lib.get("gaze_h")
+    has_h = bool(gaze_h and gaze_h.h_left and gaze_h.h_right)
     follow = HeadFollow(total_frames=ring.frames, entry_frames=ring.ring_entry,
                         deadzone=config.DEADZONE_PX, idle_timeout=config.IDLE_TIMEOUT_S,
                         entry_fps=ring.fps, down_clamp_deg=config.DOWN_CLAMP_DEG,
-                        engage_radius=config.ENGAGE_RADIUS_PX)
+                        engage_radius=config.ENGAGE_RADIUS_PX,
+                        h_total=gaze_h.frames if has_h else 0,
+                        h_left=gaze_h.h_left if has_h else 0,
+                        h_right=gaze_h.h_right if has_h else 0,
+                        elev_band_deg=config.ELEV_BAND_DEG)
     win = PetWindow(disp, scale=S)
 
     def place(clip):
@@ -79,8 +85,9 @@ def main():
                     behavior.pos[1] + disp[1] * config.HEAD_ANCHOR_RATIO)
             frame = follow.tick(dt, head, (mouse.x(), mouse.y()))
             if follow.phase != "off":
-                place(ring)
-                win.show_frame(ring.frame_path(frame))
+                clip_f = gaze_h if follow.band == "h" else ring
+                place(clip_f)
+                win.show_frame(clip_f.frame_path(frame))
                 return
         else:
             follow.reset()

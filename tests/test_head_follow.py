@@ -145,3 +145,56 @@ def test_default_engage_radius_is_effectively_unlimited():
     hf.tick(0.05, (0, 0), (5000, 0))
     hf.tick(0.05, (0, 0), (4900, -100))
     assert hf.phase == "entering"
+
+
+# ---------- 双带模型：低仰角走水平带，高仰角走环形带 ----------
+
+
+def _hf2(**kw):
+    # ring 60(入环12) + 水平带 clip: h_left=20, h_right=80, 共100帧
+    from pet.head_follow import HeadFollow
+    return HeadFollow(total_frames=60, entry_frames=12,
+                      h_total=100, h_left=20, h_right=80, **kw)
+
+
+def test_elevation_math():
+    from pet.head_follow import HeadFollow
+    assert HeadFollow.elevation((0, 0), (100, -100)) == 45.0   # 右上45°
+    assert HeadFollow.elevation((0, 0), (100, 0)) == 0.0       # 水平
+    assert HeadFollow.elevation((0, 0), (-100, 100)) == -45.0  # 左下45°
+
+
+def test_low_elevation_uses_h_band():
+    hf = _hf2()
+    for i in range(60):
+        f = hf.tick(0.05, (0, 0), (400 + i * 3, -20))   # 近水平右侧
+    assert hf.band == "h"
+    assert f > 50            # 目标在带右半（h_left+0.5带宽以上）
+
+
+def test_high_elevation_uses_ring_band():
+    hf = _hf2()
+    for i in range(60):
+        hf.tick(0.05, (0, 0), (100 + i, -500))          # 高仰角
+    assert hf.band == "ring"
+
+
+def test_band_switch_goes_through_front():
+    hf = _hf2()
+    for i in range(60):
+        hf.tick(0.05, (0, 0), (400 + i, -20))           # 先水平带
+    assert hf.band == "h"
+    phases = set()
+    for i in range(200):
+        hf.tick(0.05, (0, 0), (100 + (i % 3), -500))    # 突然高仰角
+        phases.add(hf.phase)
+    assert hf.band == "ring"
+    assert "exiting" in phases                          # 经过退出（回正）再换带
+
+
+def test_no_h_band_configured_always_ring():
+    from pet.head_follow import HeadFollow
+    hf = HeadFollow(total_frames=60, entry_frames=12)
+    for i in range(60):
+        hf.tick(0.05, (0, 0), (400 + i, -10))
+    assert hf.band == "ring"

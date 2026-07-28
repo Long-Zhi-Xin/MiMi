@@ -1,0 +1,68 @@
+{
+  "clips": {
+    "idle_sit": {
+      "dir": "idle_sit",
+      "frames": 12,
+      "fps": 12,
+      "kind": "loop",
+      "ring_entry": 0,
+      "facing": "front",
+      "size": [
+        300,
+        400
+      ],
+      "anchor": [
+        150,
+        400
+      ]
+    },
+    "ring_gaze": {
+      "dir": "ring_gaze",
+      "frames": 60,
+      "fps": 24,
+      "kind": "ring",
+      "ring_entry": 12,
+      "facing": "front",
+      "size": [
+        300,
+        400
+      ],
+      "anchor": [
+        150,
+        400
+      ]
+    },
+    "walk_left": {
+      "dir": "walk_left",
+      "frames": 8,
+      "fps": 12,
+      "kind": "loop",
+      "ring_entry": 0,
+      "facing": "left",
+      "size": [
+        300,
+        400
+      ],
+      "anchor": [
+        150,
+        400
+      ]
+    },
+    "walk_right": {
+      "dir": "walk_right",
+      "frames": 8,
+      "fps": 12,
+      "kind": "loop",
+      "ring_entry": 0,
+      "facing": "right",
+      "size": [
+        300,
+        400
+      ],
+      "anchor": [
+        150,
+        400
+      ]
+    }
+  }
+}

@@ -198,3 +198,28 @@ def test_no_h_band_configured_always_ring():
     for i in range(60):
         hf.tick(0.05, (0, 0), (400 + i, -10))
     assert hf.band == "ring"
+
+
+# ---------- 锚点式移动检测：慢速连续移动算“在动”，有界抖动算静止 ----------
+
+
+def test_slow_continuous_motion_counts_as_moving():
+    # 鼠标每 tick 只移 1px（低于单帧 2px 阈值），锚点累积应识别为“在动”→ 进入跟随
+    hf = _hf()
+    for i in range(40):
+        hf.tick(0.05, (0, 0), (400 + i, 0))
+    assert hf.phase in ("entering", "tracking")
+
+
+def test_tiny_jitter_around_point_still_idles():
+    # 在锚点 ±1px 抖动（非单调），累积不超阈值 → 视为静止，idle_timeout 后回正到 off
+    hf = _hf(idle_timeout=0.3)
+    # 先用明确移动进入跟踪
+    for i in range(20):
+        hf.tick(0.05, (0, 0), (400 + i * 5, -i * 3))
+    assert hf.phase in ("tracking", "entering")
+    # 然后只在一点附近 ±1px 抖动
+    jit = [0, 1, 0, -1, 1, 0, -1, 0]
+    for k in range(200):
+        hf.tick(0.05, (0, 0), (500 + jit[k % len(jit)], 0 + jit[(k + 3) % len(jit)]))
+    assert hf.phase == "off"

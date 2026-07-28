@@ -59,7 +59,8 @@ def main():
     behavior = Behavior(screen=(geo.width(), geo.height()), pet_size=ui["disp"],
                         wander=config.WANDER_ENABLED)
     gaze_h = lib.get("gaze_h")
-    has_h = bool(gaze_h and gaze_h.h_left and gaze_h.h_right)
+    has_h = bool(config.H_BAND_ENABLED
+                 and gaze_h and gaze_h.h_left and gaze_h.h_right)
     follow = HeadFollow(total_frames=ring.frames, entry_frames=ring.ring_entry,
                         deadzone=config.DEADZONE_PX, idle_timeout=config.IDLE_TIMEOUT_S,
                         entry_fps=ring.fps, down_clamp_deg=config.DOWN_CLAMP_DEG,

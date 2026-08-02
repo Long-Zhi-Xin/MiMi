@@ -1,0 +1,7 @@
+# 参考 GitHub Issue 模板配置
+# 允许用户在模板之外自由提交 Issue，同时引导其优先使用模板
+blank_issues_enabled: true
+contact_links:
+  - name: 💬 提问与讨论
+    url: https://github.com/MiMi/MiMi/discussions
+    about: 使用问题、想法交流请先到 Discussions 讨论。

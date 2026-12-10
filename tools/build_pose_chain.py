@@ -29,6 +29,7 @@
 给光标映射用的刻度（--pitches / --yaw-max），不参与取帧。
 """
 import argparse
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -557,7 +558,7 @@ def _flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """A → B 的前向光流（A 的像素在 B 里的去向），全分辨率坐标。
     在缩小 FLOW_SCALE 倍的图上算，再双线性放大。实测与全分辨率等价：中间列合成的中间帧离真实帧
     都是 6.5 /255，清晰度差 1~3%，而一次光流从 5 秒降到 1 秒。"""
-    from skimage.registration import optical_flow_tvl1     # 惰性导入：不用中间行时不依赖 scikit-image
+    from skimage.registration import optical_flow_tvl1     # 惰性导入：只导出首帧（--export-first）时用不到 scikit-image
     la, lb = _lum(a), _lum(b)
     f = optical_flow_tvl1(shrink(la, FLOW_SCALE), shrink(lb, FLOW_SCALE), **FLOW) * float(FLOW_SCALE)
     rr, cc = np.indices(la.shape, np.float32)
@@ -582,6 +583,8 @@ def morph_all(jobs, ext: str) -> list:
     """并行算 morph_job：一次光流约 1 秒且是单线程，全量两百多对按 CPU 物理核数分给多个进程。"""
     if not jobs:
         return []
+    if importlib.util.find_spec("skimage") is None:       # 缺依赖时别让人去读进程池里的堆栈
+        raise SystemExit("接缝和合成中间行要用 scikit-image 算光流，请先安装：pip install scikit-image")
     jobs = [(*job, ext) for job in jobs]
     workers = max(1, min(len(jobs), (os.cpu_count() or 2) // 2))     # 每个进程自带一份 numpy/scipy，别开满
     with multiprocessing.Pool(workers) as pool:

@@ -5,6 +5,7 @@
 import json
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -445,6 +446,14 @@ def test_flow_points_from_source_towards_target():
     assert abs(np.median(f[0][overlap])) < 1.0
 
 
+def test_morph_all_says_so_when_scikit_image_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "skimage", None)      # 相当于没装
+    blank = np.zeros((4, 4, 4), np.uint8)
+    assert bpc.morph_all([], "png") == []                  # 没有任务就不需要光流
+    with pytest.raises(SystemExit, match="scikit-image"):
+        bpc.morph_all([(blank, blank, (0.5,))], "png")
+
+
 def test_morph_job_puts_features_halfway():
     pytest.importorskip("skimage")
     a, b = shifted_squares()
@@ -535,6 +544,7 @@ def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys
 def test_build_without_midrows_and_export_first(tmp_path, monkeypatch):
     gen, out = tmp_path / "gen", tmp_path / "assets"
     make_library(gen)
+    monkeypatch.setattr(bpc, "morph_all", average_morph)   # 接缝仍要变形：用替身，只看结构（光流另测）
     bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12,
               midrows=False, export_first=True)
     first = np.asarray(Image.open(gen / "first" / "row_0.png").convert("RGB"), np.int16)

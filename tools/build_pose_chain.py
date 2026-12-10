@@ -12,8 +12,10 @@
 4. 视频转到哪里，网格就到哪里：按“本段首帧 → 末帧”的进度等间隔取帧，不要求停在指定角度。
 5. 行与行之间用光流对齐后混合，合成中间行（默认开）：两行只差一点俯仰，直接交叉淡化会叠出两只耳朵；
    先把两帧按光流推到中间位置再混合，中间帧是清楚的单个头，接近真实过渡帧。不用多生成视频。
-   局限：上下两行的遮挡关系变了的位置（一只耳朵原来被挡住、现在露出来）合不出来，会有淡淡的重影；
-   要彻底消除就多生成几行真实行（--rows 给更多分数，每行各一段左转、右转视频）。
+   混合时轮廓取两帧的交集（见 blend）：上下两行遮挡关系变了的位置（远侧耳朵在一行露出、在另一行被挡住）
+   以露出得少的那一帧为准，是实心的；透明度直接平均会得到半透明的重影。
+   局限：合不出“逐渐露出来”的过程，耳朵在哪两行之间消失，中间行就按没有算；真实行越密过渡越短。
+   行差得大的格子（脸型都变了）靠光流也对不齐，想更准就多生成几行真实行（--rows 给更多分数）。
 
 输入（默认 raw/pose_grid/gen2/）：
     root.png                根图：平视正前，网格中心结点
@@ -53,8 +55,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FPS = 24                                 # 生成视频的帧率
 N_FRAMES = 16                            # 每个列 / 行区间输出的帧数（含两端结点）
 SCAN_NODES = 3                           # 每段行扫描给出的结点数：中间 → 半程 → 尽头
-DEFAULT_ROWS = (1.0, 0.75, 0.5, 0.25, 0.0)
-DEFAULT_PITCHES = (80.0, 55.0, 30.0, 12.0, 0.0)      # 各真实行的标称俯仰角（度，目测估计），只给光标映射当刻度
+DEFAULT_ROWS = (1.0, 0.875, 0.75, 0.625, 0.5, 0.25, 0.0)
+DEFAULT_PITCHES = (80.0, 67.5, 55.0, 42.5, 30.0, 12.0, 0.0)   # 各真实行的标称俯仰角（度，目测估计），只给光标映射当刻度
 WATERMARK = (0.76, 0.92)                 # 生成器水印（右下角“Z AI生成”）的范围：框内一律当背景
 GREEN_MIN, SOFT_LO, SOFT_HI = 0.12, 0.04, 0.40    # 绿度：算背景 / 软边下界 / 软边上界
 EDGE_BAND, DESPILL = 3, 1.0
@@ -508,8 +510,9 @@ def seam_jobs(frames: list, node: np.ndarray, count: int) -> list:
     frames 是紧挨某个结点的片段、从结点那一端数起：第 0 帧换成结点，第 1..count 帧是从结点变形到
     视频自己的第 j 帧（比例 j/(count+1)）。生成器不会逐像素沿用给它的首帧——每段视频都把猫重画了一遍
     （色差几 /255，脸型、耳朵大小跟着变），直接接上去，光标跨过结点时整只猫会跳一下；
-    交叉淡化则是双重曝光（两组眼睛、三只耳朵），所以要按光流变形。"""
-    return [(node, frames[j], (j / (count + 1),)) for j in range(1, min(count, len(frames) - 1) + 1)]
+    交叉淡化则是双重曝光（两组眼睛、三只耳朵），所以要按光流变形。
+    solid=0：透明度照常平均（见 blend）。"""
+    return [(node, frames[j], (j / (count + 1),), 0.0) for j in range(1, min(count, len(frames) - 1) + 1)]
 
 
 def set_seam(target: list, flip: bool, node: np.ndarray, morphed: list) -> None:
@@ -566,16 +569,41 @@ def _flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.stack([ndimage.map_coordinates(c, coords, order=1, mode="nearest") for c in f])
 
 
+def blend(wa: np.ndarray, wb: np.ndarray, s: float, solid: float = 0.0) -> np.ndarray:
+    """推到中间位置的两帧按 (1−s, s) 混合（预乘 RGBA float）。solid=1 时颜色是两帧非预乘颜色的
+    加权平均（透明的那一帧不参与），所以只变轮廓、不变颜色。
+    solid=0：透明度照常加权平均。接缝用这个——同一个姿势被生成器画了两遍，差的只是毛边位置的一两像素，
+    平均出来是柔边；取交集会在结点旁突然削掉一圈。
+    solid=1：中间帧取交集，透明度 = aA^(1−s)·aB^s；往两端过渡回平均，力度 = [4s(1−s)]²。
+    合成中间行用这个——上下两行是两个姿势，一帧有毛、另一帧是背景的地方是遮挡关系变了（猫转头时
+    远侧耳朵在一行露出、在另一行被挡住），正中间取平均是半透明的重影，取交集则以露出得少的那一帧为准，
+    是实心的。但垂直过渡片里不能每一帧都取交集：耳朵会在真实行旁边一步消失（实测透明度 0.29 → 0.99），
+    所以靠近真实行的那半格里让它照常渐隐，到中间行已经完全不见；力度沿 s 平滑变化，不会跳。"""
+    if solid == 0.0:
+        return wa * (1.0 - s) + wb * s
+    aa, bb = wa[..., 3:4], wb[..., 3:4]
+    w = np.concatenate([aa > 1e-4, bb > 1e-4], -1).astype(np.float32) * np.array([1.0 - s, s], np.float32)
+    tot = w.sum(-1, keepdims=True)
+    colour = ((wa[..., :3] / np.maximum(aa, 1e-4)) * w[..., :1]
+              + (wb[..., :3] / np.maximum(bb, 1e-4)) * w[..., 1:2]) / np.maximum(tot, 1.0)
+    t = solid * (4.0 * s * (1.0 - s)) ** 2                     # 交集的力度：两端 0，正中 1
+    alpha = (1.0 - t) * (aa * (1.0 - s) + bb * s) + t * aa ** (1.0 - s) * bb ** s
+    out = np.concatenate([colour * alpha, alpha], -1)
+    out[tot[..., 0] <= 0.0] = 0.0                          # 两帧都透明
+    return out
+
+
 def morph_job(job):
-    """(a, b, steps, ext) → 中间帧列表（uint8 非预乘，与输入同尺寸）。
+    """(a, b, steps, solid, ext) → 中间帧列表（uint8 非预乘，与输入同尺寸）。
     M_s ≈ (1−s)·A(r − s·f_AB) + s·B(r − (1−s)·f_BA)：两帧各推到中间位置后再混合，
     对应的毛发、五官已经对齐，混合出来是清楚的单个头；s=0、1 就是原帧。
+    solid：轮廓是否取交集（合成中间行 1.0，接缝 0.0，见 blend）。
     进程池的入口，所以参数打包成一个元组。"""
-    a_u8, b_u8, steps, ext = job
+    a_u8, b_u8, steps, solid, ext = job
     a, b = to_premultiplied(a_u8), to_premultiplied(b_u8)
     fab, fba = _flow(a, b), _flow(b, a)
     h, w = a.shape[:2]
-    return [finish(_warp(a, fab, s) * (1.0 - s) + _warp(b, fba, 1.0 - s) * s, (0, 0, w, h), ext)
+    return [finish(blend(_warp(a, fab, s), _warp(b, fba, 1.0 - s), s, solid), (0, 0, w, h), ext)
             for s in steps]
 
 
@@ -697,7 +725,8 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
             set_seam(target, flip, node, [next(results)[0] for _ in seam_jobs(frames, node, SEAM_FRAMES)])
 
     # 中间行：结点 = 上下两行同一列的结点对齐混合；水平过渡 = 上下两行同一位置的两帧对齐混合；
-    # 中间列以外的垂直过渡 = 同一对结点从 0 到 1 的对齐混合（中间列用垂直链的真实帧）
+    # 中间列以外的垂直过渡 = 同一对结点从 0 到 1 的对齐混合（中间列用垂直链的真实帧）。
+    # 这些都是两个姿势之间的合成，轮廓取交集（solid=1），不会出现半透明的耳朵
     plan, jobs = [], []
     for i in range(n_rows - 1 if midrows else 0):
         r = i * stride + 1
@@ -706,11 +735,11 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
         for c in range(cols):
             if c != c0:
                 plan.append(("node", r, c))
-                jobs.append((row_nodes[i][c], row_nodes[i + 1][c], np.linspace(0.0, 1.0, 2 * N_FRAMES - 1)))
+                jobs.append((row_nodes[i][c], row_nodes[i + 1][c], np.linspace(0.0, 1.0, 2 * N_FRAMES - 1), 1.0))
         for c in range(cols - 1):
             for j in range(1, N_FRAMES - 1):
                 plan.append(("h", r, c, j))
-                jobs.append((row_h[i][c][j], row_h[i + 1][c][j], (0.5,)))
+                jobs.append((row_h[i][c][j], row_h[i + 1][c][j], (0.5,), 1.0))
     if jobs:
         print(f"[..] 合成中间行：{len(jobs)} 对帧各算一次双向光流")
         for key, frames in zip(plan, morph_all(jobs, ext)):
@@ -789,7 +818,7 @@ def main():
     p.add_argument("--gen", default="raw/pose_grid/gen2", help="生成素材目录（root.* / col_up / row_* / idle_loop / pet_react）")
     p.add_argument("--out", default="assets", help="素材库根目录（项目内）")
     p.add_argument("--rows", default=",".join(str(r) for r in DEFAULT_ROWS),
-                   help="各行（视频扫出来的行）在垂直链里的进度分数，自上而下，最后一个是 0（默认 5 行）")
+                   help="各行（视频扫出来的行）在垂直链里的进度分数，自上而下，最后一个是 0（默认 7 行）")
     p.add_argument("--pitches", default=",".join(str(v) for v in DEFAULT_PITCHES),
                    help="各真实行的标称俯仰角（度），顺序同 --rows，最后一个是 0；中间行取相邻两行的中点")
     p.add_argument("--yaw-max", type=float, default=75.0, help="行扫描尽头那一点的标称偏航角（度）")

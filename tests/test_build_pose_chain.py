@@ -377,8 +377,9 @@ def test_seam_jobs_ramp_from_the_node_and_set_seam_writes_the_node_end():
     node = np.zeros((4, 4, 4), np.uint8)
     frames_ = [np.full((4, 4, 4), 200, np.uint8) for _ in range(16)]
     jobs = bpc.seam_jobs(frames_, node, 4)
-    assert all(a is node and b is frames_[j] for j, (a, b, _) in enumerate(jobs, 1))
-    assert [steps for _, _, steps in jobs] == [(0.2,), (0.4,), (0.6,), (0.8,)]     # 逐帧贴近视频自己的帧
+    assert all(a is node and b is frames_[j] for j, (a, b, _, _) in enumerate(jobs, 1))
+    assert [steps for _, _, steps, _ in jobs] == [(0.2,), (0.4,), (0.6,), (0.8,)]     # 逐帧贴近视频自己的帧
+    assert all(solid == 0.0 for _, _, _, solid in jobs)                              # 接缝：透明度照常平均
     assert len(bpc.seam_jobs(frames_[:3], node, 4)) == 2                           # 片段不够长：能接几帧接几帧
     assert bpc.seam_jobs(frames_, node, 0) == []
 
@@ -425,6 +426,36 @@ def test_warp_moves_content_along_the_flow():
     assert np.array_equal(bpc._warp(pm, f, 0.0), pm)
 
 
+def test_blend_averages_for_seams_and_intersects_silhouettes_for_midrows():
+    """一帧有毛、另一帧是背景：接缝（solid=0）平均成半透明；中间行（solid=1）取交集，以露出得少的那帧为准。"""
+    a, b = frame((8, 8), (1.0, 0.0, 0.0)), frame((8, 8), (0.0, 0.0, 1.0))
+    a[:4, :4] = 0.0                                         # a 缺左上角，b 缺右下角
+    b[4:, 4:] = 0.0
+    seam = bpc.blend(a, b, 0.5)
+    assert np.allclose(seam[:4, :4, 3], 0.5) and np.allclose(seam[4:, 4:, 3], 0.5)      # 直接平均 → 半透明的重影
+    mid = bpc.blend(a, b, 0.5, 1.0)
+    assert (mid[:4, :4, 3] == 0).all() and (mid[4:, 4:, 3] == 0).all()                 # 取交集 → 那两块不出现
+    both = np.ones((8, 8), bool)
+    both[:4, :4] = both[4:, 4:] = False
+    assert (mid[..., 3][both] == 1).all()
+    assert np.allclose(mid[..., 0][both], 0.5) and np.allclose(mid[..., 2][both], 0.5)  # 颜色照旧是平均
+    for s, own in ((0.0, a), (1.0, b)):                    # 两端就是原帧（透明的那帧 0^0 = 1，不起作用）
+        assert np.allclose(bpc.blend(a, b, s, 1.0), own, atol=1e-6)
+
+
+def test_blend_fades_disputed_parts_out_before_the_midrow():
+    """垂直过渡片里，只在一帧里有的部分（另一帧的远侧耳朵）从那一端向中间渐隐，到中间已经没有：
+    每一步都取交集的话它会在真实行旁边一步冒出来（实测 0.29 → 0.99）。"""
+    a, b = frame((4, 4), (1.0, 0.0, 0.0)), frame((4, 4), (0.0, 0.0, 1.0))
+    a[0, 0] = 0.0                                           # 左上角只有 b 有
+    steps = np.linspace(0.5, 1.0, 16)                       # 中间行 → 真实行，和片段的帧数一样
+    alphas = np.array([bpc.blend(a, b, s, 1.0)[0, 0, 3] for s in steps])
+    assert alphas[0] == 0 and alphas[-1] == pytest.approx(1.0)
+    assert (np.diff(alphas) > 0).all()                      # 一路渐显，不回退
+    assert 1.0 - alphas[-2] < 0.06                          # 紧挨真实行那一帧已经差不多全在，不是一步跳出来
+    assert alphas[3] < 0.25                                 # 离中间行 1/5 处已经基本不见：停在这附近是实心的
+
+
 def shifted_squares() -> tuple:
     """两帧里同一个方块右移 32px：深色方块和中灰底对比明显，内部再放两块亮纹理给光流跟踪"""
     a, b = np.zeros((160, 200, 4), np.uint8), np.zeros((160, 200, 4), np.uint8)
@@ -451,13 +482,13 @@ def test_morph_all_says_so_when_scikit_image_is_missing(monkeypatch):
     blank = np.zeros((4, 4, 4), np.uint8)
     assert bpc.morph_all([], "png") == []                  # 没有任务就不需要光流
     with pytest.raises(SystemExit, match="scikit-image"):
-        bpc.morph_all([(blank, blank, (0.5,))], "png")
+        bpc.morph_all([(blank, blank, (0.5,), 0.0)], "png")
 
 
 def test_morph_job_puts_features_halfway():
     pytest.importorskip("skimage")
     a, b = shifted_squares()
-    out = bpc.morph_job((a, b, (0.0, 0.5, 1.0), "png"))
+    out = bpc.morph_job((a, b, (0.0, 0.5, 1.0), 0.0, "png"))
     centre = lambda img: float(np.nonzero(img[..., 3] > 128)[1].mean())
     assert abs(centre(out[1]) - (centre(a) + centre(b)) / 2) < 1.5      # 方向反了会落到方块两端之外
     assert abs(centre(out[0]) - centre(a)) < 0.5 and abs(centre(out[2]) - centre(b)) < 0.5
@@ -486,7 +517,7 @@ def make_library(gen, n: int = 24) -> None:
 def average_morph(jobs, ext):
     """morph_all 的替身：不配准、直接按比例混合。光流本身另测，这里只看网格结构。"""
     return [[np.rint(a.astype(np.float32) * (1.0 - s) + b.astype(np.float32) * s).astype(np.uint8)
-             for s in steps] for a, b, steps in jobs]
+             for s in steps] for a, b, steps, _ in jobs]
 
 
 def eyes(img: np.ndarray) -> tuple:

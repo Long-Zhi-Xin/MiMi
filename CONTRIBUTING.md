@@ -58,17 +58,19 @@ python main.py
 main.py              # 入口：装配各模块、主循环、事件编排
 config.py            # 运行参数（一期默认值，config.json 持久化运行时设置）
 pet/                 # 应用主包
-  assets.py          # Clip 数据类 + manifest 解析（惰性，不加载像素）
+  assets.py          # Clip / Gaze 数据类 + manifest 解析（惰性，不加载像素）
   animator.py        # 时间驱动帧播放器（loop / once）
   states.py          # 行为状态机 idle↔walk（纯逻辑）
-  head_follow.py     # 头眼跟随状态机：环形/水平双帧带（纯逻辑，核心算法）
+  gaze.py            # 姿态网格头眼跟随：PoseGrid 插值 + GazeTracker 弹簧（纯逻辑，核心算法）
+  head_follow.py     # 旧版环形帧带跟随状态机（纯逻辑，回退方案）
   click_arbiter.py   # 单击/双击/拖拽判定（纯逻辑）
-  window.py          # 透明置顶窗口 + HiDPI 帧缓存 + alpha 命中
+  window.py          # 透明置顶窗口 + 图层合成 + 交叉淡化 + alpha 命中 + 鼠标穿透
   tray.py            # 系统托盘菜单
   config_store.py    # config.json 原子读写
   autostart.py       # 开机自启（Windows 注册表）
 tools/               # 素材管线
-  process_clip.py    # 绿幕 mp4 → 抽帧 → 抠图 → 对齐 → 缩放 → 入库
+  build_pose_chain.py # 姿态网格：首帧相接的转头视频 → 抠像/配准/取帧/光流合成中间行 → 入库
+  process_clip.py    # 旧版单段动画：绿幕 mp4 → 抽帧 → 抠图 → 对齐 → 缩放 → 入库
   make_dev_assets.py # 生成占位素材
 tests/               # pytest 单元测试（pet 各模块 + 工具）
 packaging/           # PyInstaller 打包配置与脚本
@@ -85,7 +87,7 @@ docs/                # 设计文档与素材指南
 
 ### 架构边界：纯逻辑 vs Qt
 
-- **行为 / 算法逻辑（`states.py`、`head_follow.py`、`click_arbiter.py`、`animator.py`、`assets.py`）刻意不依赖 Qt**，只接收/返回基本数据类型（坐标、帧号）。这是为了：① 可单元测试；② 可移植。
+- **行为 / 算法逻辑（`states.py`、`head_follow.py`、`click_arbiter.py`、`animator.py`、`assets.py`、`gaze.py`）刻意不依赖 Qt**，只接收/返回基本数据类型（坐标、帧号）。这是为了：① 可单元测试；② 可移植。
 - 新写逻辑请遵循同样边界：**不要在纯逻辑模块里 import PySide6**。
 - Qt 相关（窗口、绘制、事件、托盘）集中在 `window.py` / `tray.py` / `main.py`。
 

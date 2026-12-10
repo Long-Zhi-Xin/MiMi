@@ -1,0 +1,563 @@
+"""链式姿态带素材链（tools/build_pose_chain.py）：纯函数 + 合成视频跑通整条流水线。
+
+成片的好坏靠预览图人工检查；这里保证结构正确：片段方向、行列顺序、manifest、中间行落在两行正中，
+以及光流变形的方向——方向反了叠影只会更重，不会报错。"""
+import json
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+from PIL import Image
+from scipy import ndimage
+
+import tools.build_pose_chain as bpc
+
+requires_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+
+
+def frame(shape=(40, 40), color=(0.5, 0.5, 0.5)) -> np.ndarray:
+    """预乘 RGBA float：整幅不透明的纯色帧"""
+    out = np.zeros((*shape, 4), np.float32)
+    out[..., :3] = color
+    out[..., 3] = 1.0
+    return out
+
+
+def const(value: float) -> np.ndarray:
+    return frame((4, 4), (value,) * 3)
+
+
+def scene(corner_artifact=False) -> np.ndarray:
+    """绿底 + 画面中央的棕色方块；方块里嵌一块纯绿“口袋”（爪缝）和一个黄绿色像素（眼睛）"""
+    rgb = np.zeros((40, 48, 3), np.float32)
+    rgb[..., 1] = 1.0                                     # 纯绿背景
+    rgb[8:32, 12:36] = (0.55, 0.35, 0.25)                 # 猫
+    rgb[14:18, 20:24] = (0.0, 1.0, 0.0)                   # 被猫围住的纯绿口袋
+    rgb[26, 30] = (0.55, 0.80, 0.20)                      # 猫身上的黄绿色像素：不与边缘连通
+    if corner_artifact:
+        rgb[0, 0] = (0.55, 0.35, 0.25)                    # 帧边缘的压缩噪点：连通域标号 0
+    return rgb
+
+
+def textured_cat(scale=1.0, shift=(0.0, 0.0)) -> np.ndarray:
+    """合成“猫”（源帧坐标 500×450，RGB float）：绿底上一块带随机纹理的躯干——配准靠的就是这种结构。
+    可整体缩放 scale 倍（绕画面中心）再平移 shift（像素），模拟生成器重画时的大小、位置偏差。"""
+    tex = ndimage.gaussian_filter(np.random.default_rng(0).random((500, 450)), 1.5)
+    tex = (tex - tex.min()) / (tex.max() - tex.min()) * 0.6 + 0.3
+    pm = np.zeros((500, 450, 4), np.float32)
+    pm[25:488, 75:375, :3] = tex[25:488, 75:375, None]
+    pm[25:488, 75:375, 3] = 1.0
+    pm = bpc.place(pm, (225.0, 250.0), scale, (225.0 + shift[0], 250.0 + shift[1]), (500, 450))
+    return pm[..., :3] + (1.0 - pm[..., 3:4]) * np.array([0.0, 1.0, 0.0], np.float32)
+
+
+def keyed(img: np.ndarray) -> np.ndarray:
+    """textured_cat 的输出 → 管线里的预乘帧"""
+    return bpc.premultiply(bpc.key_green(img))
+
+
+W, H = 240, 280                 # 流水线测试里合成视频的尺寸
+
+
+def cat_frame(head_dx: int = 0, head_dy: int = 0) -> np.ndarray:
+    """绿底上的“积木猫”（uint8 RGB）：带花纹的宽身体 + 上面的方头。head_dx / head_dy 是头相对正前位置的偏移。
+    体侧是横条纹、胸口有几块斑点——躯干块在上下左右都得有唯一的纹理，纯色块或竖条配准不出来。"""
+    rgb = np.zeros((H, W, 3), np.uint8)
+    rgb[:] = (0, 255, 0)
+    rgb[172:272, 40:200] = (200, 200, 200)
+    rgb[172:272, 40:70][::16] = (70, 70, 70)               # 左体侧：横条纹
+    rgb[172:272, 170:200][8::16] = (70, 70, 70)            # 右体侧：错开半格的横条纹
+    rgb[190:196, 90:100] = (90, 90, 90)                    # 胸口的斑点
+    rgb[222:228, 140:150] = (90, 90, 90)
+    rgb[150:176, 92:148] = (120, 120, 120)
+    x0, y0 = 88 + head_dx, 60 + head_dy
+    rgb[y0:y0 + 80, x0:x0 + 64] = (150, 150, 150)
+    rgb[y0 + 24:y0 + 40, x0 + 14:x0 + 22] = (255, 255, 255)       # 眼睛：定位头用的白点
+    rgb[y0 + 24:y0 + 40, x0 + 42:x0 + 50] = (255, 255, 255)
+    return rgb
+
+
+# ---------- 路径与解码 ----------
+
+def test_inside_confines_paths_to_project_root():
+    assert bpc.inside("raw/pose_grid/gen2") == (bpc.ROOT / "raw/pose_grid/gen2").resolve()
+    with pytest.raises(SystemExit):
+        bpc.inside("../outside")
+
+
+def test_find_accepts_any_listed_extension(tmp_path):
+    with pytest.raises(SystemExit):
+        bpc.find(tmp_path, "root")
+    (tmp_path / "root.jpg").write_bytes(b"")
+    assert bpc.find(tmp_path, "root").name == "root.jpg"
+
+
+@requires_ffmpeg
+def test_iter_frames_decodes_raw_video(tmp_path):
+    video = tmp_path / "g.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=0x00FF00:s=16x12:d=0.5:r=24", "-pix_fmt", "yuv420p", str(video)], check=True)
+    assert bpc.video_size(video) == (12, 16)
+    frames_ = list(bpc.iter_frames(video, 12))
+    assert len(frames_) == 6 and frames_[0].shape == (12, 16, 3)
+    assert all(fr[..., 1].mean() > 240 and fr[..., 0].mean() < 20 for fr in frames_)
+
+
+def test_fit_downscales_to_video_resolution():
+    rgb = np.full((20, 20, 3), 0.5, np.float32)
+    out = bpc.fit(rgb, (10, 10))
+    assert out.shape == (10, 10, 3) and out.mean() == pytest.approx(0.5, abs=5e-3)
+    assert bpc.fit(rgb, (20, 20)) is rgb
+
+
+# ---------- 抠像与配色 ----------
+
+def test_clear_watermark_paints_corner_green():
+    rgb = np.ones((100, 100, 3), np.float32)
+    bpc.clear_watermark(rgb)
+    assert tuple(rgb[95, 90]) == (0.0, 1.0, 0.0) and tuple(rgb[5, 5]) == (1.0, 1.0, 1.0)
+
+
+def test_clear_watermark_covers_wider_box_than_the_old_pipeline():
+    rgb = np.full((100, 80, 3), 0.5, np.float32)
+    bpc.clear_watermark(rgb)
+    assert tuple(rgb[95, 62]) == (0.0, 1.0, 0.0)          # x=0.775：旧管线的框从 0.84 才开始，漏了水印左半
+    assert tuple(rgb[80, 62]) == (0.5, 0.5, 0.5)          # 框以上不动
+
+
+def test_load_root_returns_float_and_clears_watermark(tmp_path):
+    path = tmp_path / "root.png"
+    Image.fromarray(np.full((100, 100, 3), 255, np.uint8)).save(path)
+    rgb = bpc.load_root(path)
+    assert rgb.dtype == np.float32 and rgb.max() == 1.0
+    assert tuple(rgb[95, 90]) == (0.0, 1.0, 0.0)
+
+
+def test_key_green_removes_background_but_keeps_greenish_pixels_inside_the_cat():
+    alpha = bpc.key_green(scene())[..., 3]
+    assert alpha[0, 0] == 0.0                       # 背景
+    assert alpha[20, 30] == 1.0                     # 猫
+    assert alpha[26, 30] == 1.0                     # 黄绿色眼睛：不与边缘连通，保留
+    assert alpha[15, 21] == 0.0                     # 爪缝里的纯绿口袋：按绿度判为背景
+
+
+def test_key_green_border_noise_does_not_break_keying():
+    """帧边缘有非绿噪点时，不能把整只猫都当成背景"""
+    alpha = bpc.key_green(scene(corner_artifact=True))[..., 3]
+    assert alpha[0, 1] == 0.0 and alpha[20, 30] == 1.0
+
+
+def test_key_green_soft_edge_and_despill():
+    rgb = np.zeros((12, 12, 3), np.float32)
+    rgb[:, :6] = (0.0, 1.0, 0.0)                    # 左半绿底
+    rgb[:, 6:] = (0.5, 0.5, 0.5)                    # 右半灰猫
+    rgb[6, 6] = (0.5, 0.58, 0.5)                    # 紧贴背景、略带绿的毛边：绿度 0.08
+    rgba = bpc.key_green(rgb)
+    assert rgba[6, 6, 3] == pytest.approx(1.0 - (0.08 - 0.04) / (0.40 - 0.04), abs=2e-3)
+    assert rgba[6, 6, 1] <= max(rgba[6, 6, 0], rgba[6, 6, 2]) + 1e-6      # 去溢色
+    assert rgba[6, 11, 3] == 1.0 and rgba[6, 11, 1] == pytest.approx(0.5)  # 远离背景：不动
+
+
+def test_premultiply_and_tint():
+    rgba = np.zeros((2, 2, 4), np.float32)
+    rgba[..., :3] = (1.0, 0.5, 0.25)
+    rgba[..., 3] = 0.5
+    pm = bpc.premultiply(rgba)
+    assert tuple(pm[0, 0]) == pytest.approx((0.5, 0.25, 0.125, 0.5))
+    ones = np.ones(3, np.float32)
+    out = bpc.tint(pm, ones, np.array([0.2, 0.0, 0.0], np.float32))
+    assert tuple(out[0, 0]) == pytest.approx((0.6, 0.25, 0.125, 0.5))     # 偏移按 alpha 加权
+    pm[0, 0, :4] = 0.0
+    assert tuple(bpc.tint(pm, ones, ones)[0, 0]) == (0.0, 0.0, 0.0, 0.0)       # 透明像素不被染色
+
+
+def test_prep_keys_a_green_frame():
+    raw = np.zeros((8, 8, 3), np.uint8)
+    raw[..., 1] = 255
+    raw[2:6, 2:6] = (140, 90, 60)
+    out = bpc.prep(raw)
+    assert out.shape == (8, 8, 4) and out[0, 0, 3] == 0.0 and out[4, 4, 3] == 1.0
+
+
+def test_color_match_estimates_white_fur_tint_offset():
+    plate = frame((20, 20), (0.80, 0.78, 0.76))
+    fr = plate.copy()
+    fr[..., 0] += 0.05                             # 这一帧的白毛偏粉
+    gain, off = bpc.color_match(fr, plate, y_cut=0)
+    assert np.allclose(gain, 1.0) and np.allclose(off, [-0.05, 0.0, 0.0], atol=1e-3)
+    fr[..., 1] += 0.5
+    assert bpc.color_match(fr, plate, 0)[1][1] == pytest.approx(-0.12)      # 限幅
+
+
+def test_color_match_falls_back_to_all_body_pixels():
+    plate = frame((20, 20), (0.2, 0.2, 0.2))       # 深色猫：没有“白毛”
+    fr = plate.copy()
+    fr[..., 0] += 0.05
+    assert bpc.color_match(fr, plate, y_cut=0)[1] == pytest.approx([-0.05, 0.0, 0.0], abs=1e-3)
+
+
+def test_fit_color_takes_median_over_frames():
+    plate = frame((20, 20), (0.80, 0.78, 0.76))
+    frames_ = []
+    for d in (0.02, 0.04, 0.30):                   # 一帧白毛明显偏色：中位数不受它影响
+        fr = plate.copy()
+        fr[..., 0] += d
+        frames_.append(fr)
+    gain, off = bpc.fit_color(frames_, plate, 0)
+    assert np.allclose(gain, 1.0) and off[0] == pytest.approx(-0.04, abs=2e-3)
+
+
+# ---------- 配准：把躯干对齐到根图 ----------
+
+def test_body_box_sits_inside_the_lower_body():
+    stage = bpc.make_stage(textured_cat(), (500, 450))
+    x0, y0, x1, y1 = stage.box
+    assert (x1 - x0) >= 40 and (y1 - y0) >= 30                  # 够大，纹理才够配准用
+    assert (stage.plate[y0 + bpc.PAD_TOP:y1 + bpc.PAD_TOP, x0 + bpc.PAD_X:x1 + bpc.PAD_X, 3] > 0.5).all()
+    assert y0 + bpc.PAD_TOP >= stage.y_cut                       # 在颈线以下：不受头部姿势影响
+
+
+def test_ncc_finds_template_location():
+    rng = np.random.default_rng(1)
+    img = ndimage.gaussian_filter(rng.random((90, 110)), 2.0)
+    tpl = img[30:60, 40:80]
+    corr = bpc.ncc(img, tpl)
+    assert corr.shape == (61, 71)
+    assert np.unravel_index(int(np.argmax(corr)), corr.shape) == (30, 40)
+
+
+def test_register_recovers_scale_and_shift():
+    """放大 3% 又平移过的帧：缩放要估准，按配准结果贴回画布后躯干与根图重合"""
+    stage = bpc.make_stage(textured_cat(), (500, 450))
+    moved = keyed(textured_cat(scale=1.03, shift=(7.0, -5.0)))
+    k, (dx, dy), peak = bpc.register(moved, stage.tpl, stage.box)
+    assert k == pytest.approx(1 / 1.03, abs=0.004) and peak > 0.9
+    back = stage.place(moved, k, dx, dy)
+    y0, y1 = stage.box[1] + bpc.PAD_TOP, stage.box[3] + bpc.PAD_TOP
+    x0, x1 = stage.box[0] + bpc.PAD_X, stage.box[2] + bpc.PAD_X
+    assert np.abs(back[y0:y1, x0:x1] - stage.plate[y0:y1, x0:x1]).max() < 0.08
+    still = bpc.register(keyed(textured_cat()), stage.tpl, stage.box)
+    assert still[1] == pytest.approx((0.0, 0.0), abs=0.1)       # 没动过的帧：零平移
+
+
+def test_register_with_known_scale_only_solves_shift():
+    stage = bpc.make_stage(textured_cat(), (500, 450))
+    k, (dx, dy), _ = bpc.register(keyed(textured_cat(shift=(-12.0, 9.0))), stage.tpl, stage.box, k=1.0)
+    assert k == 1.0 and (dx, dy) == pytest.approx((-12.0, 9.0), abs=0.3)
+
+
+def test_smooth_shifts_removes_jitter_but_keeps_motion():
+    flat = [(3.0, -2.0)] * 9
+    assert np.asarray(bpc.smooth_shifts(flat, 1.0)) == pytest.approx(np.asarray(flat), abs=1e-3)
+    ramp = [(float(i), 0.0) for i in range(12)]
+    assert np.asarray(bpc.smooth_shifts(ramp, 1.0))[3:-3] == pytest.approx(np.asarray(ramp)[3:-3], abs=1e-3)   # 线性运动不被拉平
+    noisy = [(10.0 + (1.0 if i % 2 else -1.0), 0.0) for i in range(12)]
+    out = bpc.smooth_shifts(noisy, 2.0)
+    assert max(abs(x - 10.0) for x, _ in out) < 0.6
+    assert bpc.smooth_shifts([(1.0, 1.0)], 1.0) == [(1.0, 1.0)]
+
+
+def test_place_scales_and_moves_source():
+    src = np.zeros((10, 10, 4), np.float32)
+    src[3:6, 4:6] = 1.0                            # 下标空间的中心在 (x=4.5, y=4)
+    out = bpc.place(src, (4.5, 4.0), 1.0, (7.5, 9.0), (20, 20))
+    assert out[9, 7, 3] == pytest.approx(1.0) and out[9, 8, 3] == pytest.approx(1.0)
+    assert out[8, 7, 3] == pytest.approx(1.0) and out[10, 7, 3] == pytest.approx(1.0)
+    assert out[11, 7, 3] == pytest.approx(0.0) and out[9, 6, 3] == pytest.approx(0.0)
+    assert out[9, 9, 3] == pytest.approx(0.0)
+    big = bpc.place(src, (4.5, 4.0), 2.0, (10.5, 10.0), (20, 20))[..., 3]
+    assert big[10, 10] == pytest.approx(1.0) and big.max() == pytest.approx(1.0)
+    ys, xs = np.nonzero(big > 0.5)                  # 放大 2 倍：中心落到 (x=10.5, y=10)，亮块变宽
+    assert ys.mean() == pytest.approx(10.0) and xs.mean() == pytest.approx(10.5)
+    assert xs.max() - xs.min() > 2 and ys.max() - ys.min() > 3
+
+
+# ---------- 进度 ----------
+
+def test_progress_projects_frame_onto_first_last_axis():
+    first = frame((40, 40), (0.2, 0.2, 0.2))
+    first[:10, :10, :3] = 1.0                      # 头在左上
+    last = frame((40, 40), (0.2, 0.2, 0.2))
+    last[:10, 20:30, :3] = 1.0                     # 头在右上
+    y_cut = 15
+    assert bpc.progress(first, first, last, y_cut) == 0.0
+    assert bpc.progress(last, first, last, y_cut) == 1.0
+    assert bpc.progress(0.5 * first + 0.5 * last, first, last, y_cut) == pytest.approx(0.5)
+    body_only = first.copy()
+    body_only[20:] *= 0.5                          # 只有身体变了：不算进度
+    assert bpc.progress(body_only, first, last, y_cut) == pytest.approx(0.0, abs=1e-6)
+    assert bpc.progress(2.0 * last - first, first, last, y_cut) == 1.0      # 超出范围夹到 1
+
+
+def test_progress_ignores_small_misregistration():
+    """头已经转到末姿势、但整体错开几像素（生成器重画常见）：模糊后仍应量出接近 1"""
+    first = frame((40, 40), (0.2, 0.2, 0.2))
+    first[:10, :10, :3] = 1.0
+    last = frame((40, 40), (0.2, 0.2, 0.2))
+    last[:10, 20:30, :3] = 1.0
+    shifted = np.roll(last, 2, axis=1)             # 右移 2px
+    assert bpc.progress(shifted, first, last, 15) > 0.85
+
+
+# ---------- 成片 ----------
+
+def test_finish_unpremultiplies_zeroes_faint_alpha_and_crops():
+    pm = np.zeros((20, 20, 4), np.float32)
+    pm[4:16, 4:16, 3] = 0.5
+    pm[4:16, 4:16, 0] = 0.5                       # 预乘红 0.5 → 非预乘 1.0
+    pm[4:16, 4:16, 1] = 0.25
+    pm[6, 6, 3] = 5 / 255                         # 近透明像素：清零（毛刺会拦截鼠标点击）
+    out = bpc.finish(pm, crop=(2, 2, 18, 18), ext="png")
+    assert out.shape == (16, 16, 4) and out.dtype == np.uint8
+    assert tuple(int(v) for v in out[6, 6]) == (255, 128, 0, 128)
+    assert out[4, 4, 3] == 0
+    assert out[..., 3][out[..., 3] > 0].min() >= bpc.ALPHA_FLOOR
+
+
+def test_finish_drops_far_fragments():
+    pm = frame((60, 40))
+    pm[30:] = 0.0
+    pm[:, 35:] = 0.0                              # 主体 30×35
+    pm[44:48, 3:7] = 1.0                          # 远处 4×4 小碎块（水印残留）
+    out = bpc.finish(pm, crop=(0, 0, 40, 60), ext="png")
+    assert out[10, 10, 3] == 255 and out[46, 5, 3] == 0
+
+
+def test_finish_bleeds_color_into_transparent_pixels_for_webp():
+    pm = np.zeros((20, 20, 4), np.float32)
+    pm[5:15, 5:15, 0] = 1.0                       # 不透明红块
+    pm[5:15, 5:15, 3] = 1.0
+    webp = bpc.finish(pm, crop=(0, 0, 20, 20), ext="webp")
+    png = bpc.finish(pm, crop=(0, 0, 20, 20), ext="png")
+    assert tuple(int(v) for v in webp[10, 4]) == (255, 0, 0, 0)         # 透明像素带上邻近颜色
+    assert tuple(int(v) for v in png[10, 4]) == (0, 0, 0, 0)
+    assert tuple(int(v) for v in webp[10, 10]) == (255, 0, 0, 255)      # 不透明像素不变
+
+
+# ---------- 链：画布、视频分析、取帧 ----------
+
+def test_make_stage_centres_canvas_on_feet():
+    stage = bpc.make_stage(cat_frame().astype(np.float32) / 255.0, (H, W))
+    w, h = stage.crop[2] - stage.crop[0], stage.crop[3] - stage.crop[1]
+    assert abs(stage.anchor[0] * 2 - w) <= 2              # 脚底锚点在水平正中
+    assert stage.anchor[1] == h                            # 贴着画布底边
+    assert 0 < stage.head[0] < w and 0 < stage.head[1] < h // 2
+    assert stage.plate.shape == (*stage.shape, 4) and stage.plate[..., 3].max() == 1.0
+    assert 0 <= stage.crop[0] < stage.crop[2] <= stage.shape[1] and 0 <= stage.crop[1] < stage.crop[3] <= stage.shape[0]
+
+
+def test_clip_at_follows_monotone_envelope():
+    clip = bpc.Clip("x", [], 1.0, [], [], [0.0, 0.1, 0.3, 0.25, 0.6, 1.0])
+    assert clip.at([0.0, 0.3, 0.26, 0.5, 1.0]) == [0, 2, 2, 4, 5]     # 回摆的那一帧不会被选中
+    assert clip.settled() == 5
+    assert clip.at(0.9) == 5                                            # 标量也行；没走到的进度由末帧顶住
+
+
+def test_adhesion_measures_mean_colour_gap():
+    a = np.zeros((4, 4, 4), np.uint8)
+    a[..., 3] = 255
+    b = a.copy()
+    b[..., :3] = 20
+    assert bpc.adhesion(a, a) == 0.0
+    assert bpc.adhesion(a, b) == pytest.approx(20.0)
+    b[..., 3] = 0
+    assert bpc.adhesion(a, b) == 255.0                                  # 没有重叠的不透明像素
+
+
+def test_describe_reports_backswing():
+    good = bpc.Clip("g", [None] * 3, 1.0, [(0.0, 0.0)] * 3, [0.99] * 3, [0.0, 0.5, 1.0])
+    bad = bpc.Clip("b", [None] * 4, 1.0, [(0.0, 0.0)] * 4, [0.99] * 4, [0.0, 0.6, 0.4, 1.0])
+    assert "回摆" not in bpc.describe(good)
+    assert "4 帧" in bpc.describe(bad) and "回摆 0.20" in bpc.describe(bad)
+
+
+def test_seam_jobs_ramp_from_the_node_and_set_seam_writes_the_node_end():
+    node = np.zeros((4, 4, 4), np.uint8)
+    frames_ = [np.full((4, 4, 4), 200, np.uint8) for _ in range(16)]
+    jobs = bpc.seam_jobs(frames_, node, 4)
+    assert all(a is node and b is frames_[j] for j, (a, b, _) in enumerate(jobs, 1))
+    assert [steps for _, _, steps in jobs] == [(0.2,), (0.4,), (0.6,), (0.8,)]     # 逐帧贴近视频自己的帧
+    assert len(bpc.seam_jobs(frames_[:3], node, 4)) == 2                           # 片段不够长：能接几帧接几帧
+    assert bpc.seam_jobs(frames_, node, 0) == []
+
+    target = list(frames_)
+    bpc.set_seam(target, False, node, ["m1", "m2", "m3", "m4"])
+    assert target[:5] == [node, "m1", "m2", "m3", "m4"] and target[5] is frames_[5]
+    target = list(frames_)
+    bpc.set_seam(target, True, node, ["m1", "m2"])                                 # 倒着放的片段：结点在最后一帧
+    assert target[-3:] == ["m2", "m1", node] and target[0] is frames_[0]
+
+
+# ---------- 中间行：光流对齐后混合 ----------
+
+def test_shrink_averages_blocks_for_gray_and_rgba():
+    img = np.arange(16, dtype=np.float32).reshape(4, 4)
+    assert np.array_equal(bpc.shrink(img, 2), [[2.5, 4.5], [10.5, 12.5]])
+    rgba = np.zeros((4, 4, 4), np.float32)
+    rgba[..., 3] = 1.0
+    rgba[0, 0, 0] = 8.0
+    out = bpc.shrink(rgba, 2)
+    assert out.shape == (2, 2, 4) and out[0, 0, 0] == 2.0 and (out[..., 3] == 1.0).all()
+    assert bpc.shrink(np.ones((5, 5), np.float32), 2).shape == (2, 2)        # 除不尽的边丢掉
+
+
+def test_with_mids_inserts_midpoints():
+    assert bpc.with_mids([1.0, 0.5, 0.0]) == [1.0, 0.75, 0.5, 0.25, 0.0]
+    assert bpc.with_mids([1.0, 0.0]) == [1.0, 0.5, 0.0]
+
+
+def test_to_premultiplied():
+    out = bpc.to_premultiplied(np.array([[[128, 200, 255, 128]]], np.uint8))
+    assert out[0, 0, 3] == pytest.approx(128 / 255)
+    assert out[0, 0, 1] == pytest.approx(200 / 255 * 128 / 255, abs=1e-6)
+
+
+def test_warp_moves_content_along_the_flow():
+    pm = np.zeros((16, 32, 4), np.float32)
+    pm[4:12, 8:16] = 1.0
+    f = np.zeros((2, 16, 32), np.float32)
+    f[1] = 6.0                                            # 每个像素的流：向右 6 像素
+    out = bpc._warp(pm, f, 1.0)
+    centre = lambda a: float(np.nonzero(a[..., 3] > 0.5)[1].mean())
+    assert centre(out) == pytest.approx(centre(pm) + 6.0, abs=0.01)
+    assert np.array_equal(bpc._warp(pm, f, 0.0), pm)
+
+
+def shifted_squares() -> tuple:
+    """两帧里同一个方块右移 32px：深色方块和中灰底对比明显，内部再放两块亮纹理给光流跟踪"""
+    a, b = np.zeros((160, 200, 4), np.uint8), np.zeros((160, 200, 4), np.uint8)
+    for img, x0 in ((a, 40), (b, 72)):
+        img[50:110, x0:x0 + 60] = (40, 40, 40, 255)
+        img[62:70, x0 + 8:x0 + 16] = (230, 230, 230, 255)
+        img[90:98, x0 + 40:x0 + 48] = (230, 230, 230, 255)
+    return a, b
+
+
+def test_flow_points_from_source_towards_target():
+    pytest.importorskip("skimage")
+    a, b = shifted_squares()
+    f = bpc._flow(bpc.to_premultiplied(a), bpc.to_premultiplied(b))
+    assert f.shape == (2, 160, 200)
+    overlap = np.zeros((160, 200), bool)
+    overlap[55:60, 78:94] = True                          # 两帧方块重叠处的一条纯色带
+    assert np.median(f[1][overlap]) == pytest.approx(32.0, abs=1.5)     # 方向反了会是 -32
+    assert abs(np.median(f[0][overlap])) < 1.0
+
+
+def test_morph_job_puts_features_halfway():
+    pytest.importorskip("skimage")
+    a, b = shifted_squares()
+    out = bpc.morph_job((a, b, (0.0, 0.5, 1.0), "png"))
+    centre = lambda img: float(np.nonzero(img[..., 3] > 128)[1].mean())
+    assert abs(centre(out[1]) - (centre(a) + centre(b)) / 2) < 1.5      # 方向反了会落到方块两端之外
+    assert abs(centre(out[0]) - centre(a)) < 0.5 and abs(centre(out[2]) - centre(b)) < 0.5
+
+
+# ---------- 整条流水线 ----------
+
+def write_video(path, frames) -> None:
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+                    "-r", "24", "-i", "-", "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(path)],
+                   input=b"".join(fr.tobytes() for fr in frames), check=True)
+
+
+def make_library(gen, n: int = 24) -> None:
+    """合成一套链式素材（2 行）：根图 + 垂直链（头抬 40px）+ 每行左右各一段行扫描（头横移 48px）。
+    行扫描的首帧比链上对应那一帧低 2px：生成器不会逐像素沿用给它的首帧。"""
+    gen.mkdir(parents=True)
+    Image.fromarray(cat_frame()).save(gen / "root.png")
+    write_video(gen / "col_up.mp4", [cat_frame(0, -round(40 * i / (n - 1))) for i in range(n)])
+    for i, dy in ((0, -40), (1, 0)):
+        for side, span in (("r", 48), ("l", -48)):
+            write_video(gen / f"row_{i}_{side}.mp4",
+                        [cat_frame(round(span * t / (n - 1)), dy + 2) for t in range(n)])
+
+
+def average_morph(jobs, ext):
+    """morph_all 的替身：不配准、直接按比例混合。光流本身另测，这里只看网格结构。"""
+    return [[np.rint(a.astype(np.float32) * (1.0 - s) + b.astype(np.float32) * s).astype(np.uint8)
+             for s in steps] for a, b, steps in jobs]
+
+
+def eyes(img: np.ndarray) -> tuple:
+    """两只眼睛白点的平均 (x, y)。"""
+    ys, xs = np.nonzero((img[..., :3] > 235).all(axis=-1) & (img[..., 3] > 200))
+    return float(xs.mean()), float(ys.mean())
+
+
+@requires_ffmpeg
+def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys):
+    gen, out = tmp_path / "gen", tmp_path / "assets"
+    make_library(gen)
+    out.mkdir()
+    stale = out / "gaze" / "k_9_9"
+    stale.mkdir(parents=True)
+    (stale / "frame_000.png").write_bytes(b"stale")       # 上一版素材留下的片段
+    monkeypatch.setattr(bpc, "morph_all", average_morph)
+    bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12)
+
+    g = json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]
+    assert g["yaws"] == [-60.0, -30.0, 0.0, 30.0, 60.0]
+    assert g["pitches"] == [40.0, 20.0, 0.0]              # 中间行取相邻两行的中点
+    assert len(g["clips"]) == 15 + 12 + 10 and g["ext"] == "png"
+    assert all(g["clips"][f"k_{r}_{c}"] == 1 for r in range(3) for c in range(5))
+    assert all(g["clips"][f"h_{r}_{c}"] == 16 for r in range(3) for c in range(4))
+    assert all(g["clips"][f"v_{c}_{r}"] == 16 for c in range(5) for r in range(2))     # 每一列都有垂直过渡
+    assert all((out / "gaze" / cid / f"frame_{i:03d}.png").exists()
+               for cid, n in g["clips"].items() for i in range(n))
+    assert not stale.exists()
+
+    def load(cid, i=0):
+        return np.asarray(Image.open(out / "gaze" / cid / f"frame_{i:03d}.png").convert("RGBA"), np.int16)
+
+    def same(x, y):
+        return float(np.abs(x - y).mean()) < 4.0
+
+    for r in range(3):                                    # 左侧扫描从中间转向左，切片后方向是 左 → 右
+        assert same(load(f"h_{r}_0", 0), load(f"k_{r}_0")) and same(load(f"h_{r}_0", 15), load(f"k_{r}_1"))
+        assert same(load(f"h_{r}_3", 0), load(f"k_{r}_3")) and same(load(f"h_{r}_3", 15), load(f"k_{r}_4"))
+    for r in (0, 2):                                      # 紧挨中间列的片段从行结点起步，不是从视频首帧
+        assert np.array_equal(load(f"h_{r}_2", 0), load(f"k_{r}_2"))
+        assert np.array_equal(load(f"h_{r}_1", 15), load(f"k_{r}_2"))
+    assert np.array_equal(load("v_2_1", 15), load("k_2_2"))               # 中间列最下面一段同样从根图结点起步
+    assert same(load("v_2_0", 0), load("k_0_2")) and same(load("v_2_0", 15), load("k_1_2"))   # 垂直过渡自上而下
+    assert same(load("v_0_1", 0), load("k_1_0")) and same(load("v_0_1", 15), load("k_2_0"))
+    for r in (0, 2):                                      # 真实行从左到右，头越来越靠右，半程结点在正中
+        xs = [eyes(load(f"k_{r}_{c}"))[0] for c in range(5)]     # （中间行的结点来自不配准的替身，不查）
+        assert xs == sorted(xs) and abs(xs[1] - (xs[0] + xs[2]) / 2) < 3
+    ys = [eyes(load(f"k_{r}_2"))[1] for r in range(3)]    # 中间列自上而下，中间行落在两行正中
+    assert ys[0] < ys[1] < ys[2] and abs((ys[1] - ys[0]) - (ys[2] - ys[1])) < 4
+    assert "首帧与行结点色差" in capsys.readouterr().out
+
+
+@requires_ffmpeg
+def test_build_without_midrows_and_export_first(tmp_path, monkeypatch):
+    gen, out = tmp_path / "gen", tmp_path / "assets"
+    make_library(gen)
+    bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12,
+              midrows=False, export_first=True)
+    first = np.asarray(Image.open(gen / "first" / "row_0.png").convert("RGB"), np.int16)
+    assert np.abs(first - cat_frame(0, -40)).mean() < 6 and not out.exists()      # 只导出首帧，不动素材库
+    bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12,
+              midrows=False)
+    clips = json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]["clips"]
+    assert len(clips) == 10 + 8 + 1 and "v_2_0" in clips and "v_0_0" not in clips  # 只有中间列有垂直过渡
+    assert json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]["pitches"] == [40.0, 0.0]
+
+
+@requires_ffmpeg
+def test_build_rejects_incomplete_input(tmp_path):
+    gen, out = tmp_path / "gen", tmp_path / "assets"
+    make_library(gen)
+    (gen / "row_1_l.mp4").unlink()
+    args = dict(yaw_max=60.0, ext="png", idle_fps=12)
+    with pytest.raises(SystemExit, match="不齐全"):
+        bpc.build(gen, out, [1.0, 0.0], [40.0, 0.0], **args)
+    with pytest.raises(SystemExit, match="递减分数"):
+        bpc.build(gen, out, [1.0, 0.5], [40.0, 20.0], **args)
+    with pytest.raises(SystemExit, match="递减角度"):
+        bpc.build(gen, out, [1.0, 0.0], [0.0, 40.0], **args)
+    (gen / "col_up.mp4").unlink()
+    with pytest.raises(SystemExit, match="缺少垂直链"):
+        bpc.build(gen, tmp_path / "x", [1.0, 0.0], [40.0, 0.0], **args)

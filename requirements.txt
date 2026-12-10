@@ -2,6 +2,7 @@ PySide6>=6.6
 numpy>=1.26
 scipy>=1.11
 Pillow>=10.0
+scikit-image>=0.25
 pytest>=8.0
 rembg>=2.0
 onnxruntime>=1.17

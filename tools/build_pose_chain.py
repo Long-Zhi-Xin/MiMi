@@ -1,0 +1,806 @@
+"""链式姿态带素材链：根图 + “首帧接上一段真实帧”的视频 → 透明序列帧 + manifest 登记。
+
+关键做法（都是实测得出的）：
+1. 没有关键姿势图。视频从不精确复现另一张单独生成的图（头的位置、大小、耳朵形状都对不上），
+   拿它当每段视频的终点只能靠交叉淡化硬接，结点附近就是重影。这里每个网格结点都是某段视频里的
+   真实帧，下一段视频以它为首帧——模型只需要“从这一帧自然动起来”。
+2. 不锁身。转头时模型会带动肩颈一起动，把身体换回根图会在脖子上留一道台阶；这里整只猫取自视频帧，
+   只把躯干配准到根图上，猫不会在画面里滑动。
+3. 结点处按光流变形接缝。生成器不会逐像素沿用给它的首帧——每段视频都把猫重画了一遍（色差几 /255，
+   脸型、耳朵大小跟着变；垂直链的首帧离根图 10.8/255）。紧挨结点的片段，前几帧从结点变形到视频自己的帧：
+   直接接上去光标跨过结点时整只猫会跳一下，交叉淡化则是双重曝光。
+4. 视频转到哪里，网格就到哪里：按“本段首帧 → 末帧”的进度等间隔取帧，不要求停在指定角度。
+5. 行与行之间用光流对齐后混合，合成中间行（默认开）：两行只差一点俯仰，直接交叉淡化会叠出两只耳朵；
+   先把两帧按光流推到中间位置再混合，中间帧是清楚的单个头，接近真实过渡帧。不用多生成视频。
+   局限：上下两行的遮挡关系变了的位置（一只耳朵原来被挡住、现在露出来）合不出来，会有淡淡的重影；
+   要彻底消除就多生成几行真实行（--rows 给更多分数，每行各一段左转、右转视频）。
+
+输入（默认 raw/pose_grid/gen2/）：
+    root.png                根图：平视正前，网格中心结点
+    col_up.mp4              首帧 = 根图，头从平视抬到最高。中间列的垂直链，各行的中心结点都取自它
+    row_<i>_r.mp4 / _l.mp4  首帧 = 第 i 行在 col_up 里的那一帧（--export-first 导出），头转向画面右 / 左侧
+    idle_loop.mp4 / pet_react.mp4   可选：首帧 = 根图的待机 / 摸摸视频
+输出：
+    gaze/<片段>/frame_NNN.webp   k_行_列 结点 / h_行_列区间 水平过渡 / v_列_行区间 垂直过渡
+    idle_v2/ pet_react_v2/
+    manifest.json 的 "gaze" 段
+
+行按 col_up 的进度分数指定（--rows，自上而下，最后一个是 0 = 根图）；偏航、俯仰的标称角度只是
+给光标映射用的刻度（--pitches / --yaw-max），不参与取帧。
+"""
+import argparse
+import json
+import multiprocessing
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+from scipy.signal import fftconvolve
+
+try:
+    from tools.process_clip import keep_largest_component
+except ImportError:                      # 直接作为脚本运行（python tools/build_pose_chain.py）
+    from process_clip import keep_largest_component
+
+ROOT = Path(__file__).resolve().parent.parent
+
+FPS = 24                                 # 生成视频的帧率
+N_FRAMES = 16                            # 每个列 / 行区间输出的帧数（含两端结点）
+SCAN_NODES = 3                           # 每段行扫描给出的结点数：中间 → 半程 → 尽头
+DEFAULT_ROWS = (1.0, 0.75, 0.5, 0.25, 0.0)
+DEFAULT_PITCHES = (80.0, 55.0, 30.0, 12.0, 0.0)      # 各真实行的标称俯仰角（度，目测估计），只给光标映射当刻度
+WATERMARK = (0.76, 0.92)                 # 生成器水印（右下角“Z AI生成”）的范围：框内一律当背景
+GREEN_MIN, SOFT_LO, SOFT_HI = 0.12, 0.04, 0.40    # 绿度：算背景 / 软边下界 / 软边上界
+EDGE_BAND, DESPILL = 3, 1.0
+POCKET_GREEN = 0.60                      # 连通域平均绿度超过它即纯绿背景（爪缝里不与边缘连通的小块）
+ALPHA_FLOOR = 6                          # 近透明像素清零：alpha 1~5 的毛刺仍会拦截鼠标点击
+PAD_X, PAD_TOP, PAD_BOTTOM = 60, 80, 30  # 视频帧贴到画布时四周留的空白
+BODY_CUT = 0.50                          # 颈线 = 根图猫高的 50%：其下只用于配准 / 配色，其上才算头部区域
+SIDE_MARGIN, TOP_MARGIN = 56, 40         # 成品画布在猫左右 / 上方留的空白：转开的头、耳朵会伸出身体轮廓
+BOTTOM_MARGIN = 16                       # 爪子触地带到画布底边
+# 配准（见 register）：躯干块取猫高的 60% ~ 86%（离地），左右各让开 28px 轮廓；四周留 40px 搜平移
+PATCH_TOP, PATCH_BOTTOM, PATCH_INSET, PATCH_MARGIN, PATCH_BLUR = 0.60, 0.14, 28, 40, 2.5
+SCALE_RANGE = (0.94, 1.06)               # 缩放搜索范围（源帧 → 根图）
+SHIFT_SMOOTH = 2.0                       # 逐帧平移量沿时间的高斯平滑（源帧），压掉配准抖动
+SETTLED = 0.97                           # 进度到达末帧的 97% 就算“转到位”
+ADHESION_WARN = 8.0                      # 首帧与行结点的平均色差（1/255）超过它：这段的首帧没被沿用
+SEAM_FRAMES = 4                          # 紧挨结点的片段，前几帧从结点光流变形到视频自己的帧（见 seam_jobs）
+PROGRESS_BLUR = 8.0                      # 量进度前先把画面模糊掉的像素数（源帧坐标），见 _coarse
+FLOW = dict(attachment=15.0, tightness=0.3, num_warp=10, num_iter=10, prefilter=True)   # TV-L1 光流参数
+FLOW_SCALE = 2                           # 光流在缩小 2 倍的图上算再放大：精度不变，快 5 倍（见 _flow）
+WEBP_OPTS = dict(quality=90, alpha_quality=100, method=4, use_sharp_yuv=True)
+
+
+# ---------- 路径与解码 ----------
+
+def inside(rel: str) -> Path:
+    """把命令行给的相对路径限定在项目目录内，拒绝越界读写。"""
+    p = (ROOT / rel).resolve()
+    if not p.is_relative_to(ROOT):
+        raise SystemExit(f"路径必须在项目目录内：{rel}")
+    return p
+
+
+def find(gen: Path, stem: str, exts=("png", "jpg", "jpeg", "webp")) -> Path:
+    for ext in exts:
+        if (gen / f"{stem}.{ext}").exists():
+            return gen / f"{stem}.{ext}"
+    raise SystemExit(f"缺少 {stem}.*（{gen}）")
+
+
+def video_size(video: Path) -> tuple:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=width,height", "-of", "csv=p=0", str(video)],
+                         check=True, capture_output=True, text=True).stdout.strip()
+    w, h = out.split(",")[:2]
+    return int(h), int(w)
+
+
+def iter_frames(video: Path, fps: int):
+    """ffmpeg 解码成原始 RGB 流，逐帧产出 uint8 (H, W, 3)：不落盘，也不走 PNG 编解码。"""
+    h, w = video_size(video)
+    proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(video), "-vf", f"fps={fps}",
+                             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    n = w * h * 3
+    try:
+        while True:
+            buf = proc.stdout.read(n)
+            if len(buf) < n:
+                break
+            yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+
+def fit(rgb: np.ndarray, size: tuple) -> np.ndarray:
+    """缩放到指定 (高, 宽)：根图分辨率高于视频，先统一到视频尺寸再进入同一条流水线。"""
+    if rgb.shape[:2] == size:
+        return rgb
+    img = Image.fromarray(np.round(rgb * 255).astype(np.uint8)).resize((size[1], size[0]), Image.LANCZOS)
+    return np.asarray(img, dtype=np.float32) / 255.0
+
+
+# ---------- 抠像与配色 ----------
+
+def key_green(rgb: np.ndarray) -> np.ndarray:
+    """绿幕抠像：RGB float → RGBA float（0..1）。
+    背景 = 与画面边缘连通的绿色连通域，加上被猫围住的小块纯绿（爪缝里不与边缘连通
+    的“口袋”，按连通域平均绿度判定）；猫内部的绿调像素（黄绿色眼睛）绿度远低于纯绿，
+    不会被抠掉。背景向外 EDGE_BAND 像素内按绿度给软 alpha，并在同一范围内去溢色：
+    g 压到不超过 max(r, b)，白毛边缘不再泛绿。"""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    greenness = g - np.maximum(r, b)                       # >0 越绿
+    labels, n = ndimage.label(greenness > GREEN_MIN, structure=np.ones((3, 3), bool))
+    border = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+    border = border[border > 0]          # 标号 0 = 非绿像素；帧边缘偶有压缩造成的非绿点，不能算背景
+    counts = np.bincount(labels.ravel(), minlength=n + 1)
+    sums = np.bincount(labels.ravel(), weights=greenness.ravel(), minlength=n + 1)
+    pure = (counts > 0) & (sums / np.maximum(counts, 1) > POCKET_GREEN)
+    pure[0] = False
+    bg = np.isin(labels, border) | pure[labels]
+    near = ndimage.binary_dilation(bg, iterations=EDGE_BAND)
+    soft = 1.0 - np.clip((greenness - SOFT_LO) / (SOFT_HI - SOFT_LO), 0.0, 1.0)
+    alpha = np.where(bg, 0.0, np.where(near, soft, 1.0))
+    g2 = np.clip(g - np.where(near, np.clip(greenness, 0.0, None), 0.0) * DESPILL, 0.0, 1.0)
+    return np.stack([r, g2, b, alpha], axis=-1)
+
+
+def premultiply(rgba: np.ndarray) -> np.ndarray:
+    """转预乘 alpha：重采样与合成时透明像素的颜色不会渗进毛边。"""
+    out = rgba.copy()
+    out[..., :3] *= rgba[..., 3:4]
+    return out
+
+
+def color_match(frame: np.ndarray, plate: np.ndarray, y_cut: int) -> tuple:
+    """估计把 frame 白毛色调贴到根图的逐通道偏移，返回 (gain 恒为 1, offset)，各 (3,)。
+    各段视频里白毛的色偏（偏粉、偏绿）不一样，直接混合会看出色差。做法：取颈线以下两者都不透明的
+    “白毛”像素（亮且低饱和），用通道均值之差作为偏移，只校正色调、不动对比度——逐像素回归在这里
+    行不通，毛发纹理与根图相关性很低，回归斜率会被拖到 0.6 左右。偏移限幅 ±0.12。"""
+    both = (frame[..., 3] > 0.99) & (plate[..., 3] > 0.99)
+    both[:y_cut] = False
+
+    def white(pm: np.ndarray) -> np.ndarray:
+        rgb = pm[..., :3]
+        top, low = rgb.max(axis=-1), rgb.min(axis=-1)
+        return both & (top > 0.60) & (top - low < 0.16)
+
+    sel = white(frame) | white(plate)
+    if int(sel.sum()) < 500:                   # 白毛太少（异常素材）：退回全部身体像素
+        sel = both
+    off = np.clip(plate[..., :3][sel].mean(axis=0) - frame[..., :3][sel].mean(axis=0),
+                  -0.12, 0.12).astype(np.float32)
+    return np.ones(3, np.float32), off
+
+
+def tint(frame: np.ndarray, gain: np.ndarray, off: np.ndarray) -> np.ndarray:
+    """把 color_match 的变换作用到预乘帧上（预乘色 = gain * 原色 + offset * alpha）。"""
+    out = frame.copy()
+    out[..., :3] = np.clip(frame[..., :3] * gain + frame[..., 3:4] * off, 0.0, 1.0)
+    return out
+
+
+def fit_color(frames: list, plate: np.ndarray, y_cut: int) -> tuple:
+    """一段视频共用一套颜色变换：取各帧估计值的中位数，避免逐帧校正带来闪烁。"""
+    fits = [color_match(pm, plate, y_cut) for pm in frames]
+    return (np.ones(3, np.float32),
+            np.median([f[1] for f in fits], axis=0).astype(np.float32))
+
+
+# ---------- 配准：把每一帧的躯干对齐到根图 ----------
+
+def place(src: np.ndarray, src_center: tuple, k: float, dst_center: tuple, shape: tuple) -> np.ndarray:
+    """把 src 以相似变换（缩放 k，src_center 落到 dst_center）重采样到 shape 画布。
+    两个中心都是 (x, y)；数组轴是 (行, 列)，所以偏移要按 [y, x] 给。"""
+    mat = np.array([[1.0 / k, 0, 0], [0, 1.0 / k, 0], [0, 0, 1]], np.float32)
+    off = np.array([src_center[1] - dst_center[1] / k,
+                    src_center[0] - dst_center[0] / k, 0], np.float32)
+    return ndimage.affine_transform(src, mat, offset=off, output_shape=(*shape, 4),
+                                    order=1, mode="constant", cval=0.0)
+
+
+def body_box(plate: np.ndarray, y_cut: int) -> tuple:
+    """配准用的躯干块（源帧坐标 (x0, y0, x1, y1)）：颈线以下、爪子和尾巴以上，左右让开轮廓边缘。
+    这一段（前腿、胸口、体侧）不随头部姿势变化，是各帧里最可靠的对齐依据。"""
+    solid = plate[..., 3] > 0.5
+    rows = np.flatnonzero(solid.any(axis=1))
+    h = rows[-1] - rows[0] + 1
+    y0, y1 = int(rows[0] + round(PATCH_TOP * h)), int(rows[-1] - round(PATCH_BOTTOM * h))
+    assert y0 >= y_cut, "躯干块必须在颈线以下"
+    xs = np.flatnonzero(solid[y0:y1].any(axis=0))
+    return (int(xs[0]) + PATCH_INSET - PAD_X, y0 - PAD_TOP,
+            int(xs[-1]) + 1 - PATCH_INSET - PAD_X, y1 - PAD_TOP)
+
+
+def body_patch(pm: np.ndarray, box: tuple) -> np.ndarray:
+    """躯干块的匹配用灰度（预乘 RGB 均值，轻微模糊）：压掉毛发细节，留下腿、胸口、体侧的结构边缘。"""
+    x0, y0, x1, y1 = box
+    return ndimage.gaussian_filter(pm[y0:y1, x0:x1, :3].mean(axis=-1), PATCH_BLUR)
+
+
+def ncc(img: np.ndarray, tpl: np.ndarray) -> np.ndarray:
+    """归一化互相关（FFT 实现）：tpl 在 img 每个位置上的匹配分，形状 = 可放位置数。"""
+    img, tpl = img.astype(np.float64), tpl.astype(np.float64)
+    th, tw = tpl.shape
+    n = th * tw
+    t = tpl - tpl.mean()
+    num = fftconvolve(img, t[::-1, ::-1], mode="valid")            # t 已零均值：等价于 Σ(img-ī)(t-t̄)
+    ones = np.ones((th, tw))
+    s1 = fftconvolve(img, ones, mode="valid")                      # 窗口内 img 之和
+    s2 = fftconvolve(img * img, ones, mode="valid")                # 窗口内 img² 之和
+    return num / np.sqrt(np.maximum(s2 - s1 * s1 / n, 1e-9) * (t * t).sum())
+
+
+def _subpixel(arr: np.ndarray, i: int) -> float:
+    """峰值附近的抛物线插值：亚像素修正量（在边界上为 0）"""
+    if not 0 < i < len(arr) - 1:
+        return 0.0
+    den = arr[i - 1] - 2.0 * arr[i] + arr[i + 1]
+    return float((arr[i - 1] - arr[i + 1]) / 2.0 / den) if den < 0 else 0.0
+
+
+def register(pm: np.ndarray, tpl: np.ndarray, box: tuple, k: float = None) -> tuple:
+    """把源帧的躯干块配准到根图的模板 tpl（取自根图的同一块）。
+    返回 (k, (dx, dy), 峰值)：k 是源帧 → 根图的缩放；(dx, dy) 是源帧内容相对根图多出来的
+    平移（根图像素，配准时减掉）；峰值是归一化互相关的最大值，太小说明没对上。
+    给了 k 就只求平移（一段视频里缩放不变，用几帧估一次即可）。"""
+    x0, y0, x1, y1 = box
+    th, tw = tpl.shape
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    out_h, out_w = th + 2 * PATCH_MARGIN, tw + 2 * PATCH_MARGIN
+    gray = pm[..., :3].mean(axis=-1)
+
+    def score(scale: float) -> np.ndarray:
+        """源帧按 scale 重采样到根图尺度（窗口 = 躯干块四周各留 PATCH_MARGIN），与模板做互相关。
+        注意这里是对 2 维灰度图做变换：矩阵和偏移必须是 2 维的（3×3 会被当成齐次矩阵，偏移被忽略）。"""
+        mat = np.array([[1.0 / scale, 0], [0, 1.0 / scale]], np.float32)
+        off = (cy - out_h / 2.0 / scale, cx - out_w / 2.0 / scale)      # 轴序 (行, 列)
+        win = ndimage.affine_transform(gray, mat, offset=off, output_shape=(out_h, out_w),
+                                       order=1, mode="constant", cval=0.0)
+        return ncc(ndimage.gaussian_filter(win, PATCH_BLUR), tpl)
+
+    if k is None:
+        coarse = np.arange(SCALE_RANGE[0], SCALE_RANGE[1] + 1e-6, 0.01)
+        best = float(coarse[int(np.argmax([score(s).max() for s in coarse]))])
+        fine = best + np.arange(-0.01, 0.0101, 0.0025)
+        k = float(fine[int(np.argmax([score(s).max() for s in fine]))])
+    corr = score(k)
+    py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
+    dx = px - PATCH_MARGIN + _subpixel(corr[py, :], px)
+    dy = py - PATCH_MARGIN + _subpixel(corr[:, px], py)
+    return k, (float(dx), float(dy)), float(corr[py, px])
+
+
+def smooth_shifts(shifts: list, sigma: float) -> list:
+    """逐帧平移量沿时间平滑：配准本身有零点几像素的抖动，别让它变成头部的细颤。"""
+    if sigma <= 0 or len(shifts) < 3:
+        return shifts
+    arr = np.asarray(shifts, np.float64)
+    return np.stack([ndimage.gaussian_filter1d(arr[:, 0], sigma, mode="nearest"),
+                     ndimage.gaussian_filter1d(arr[:, 1], sigma, mode="nearest")], axis=1).tolist()
+
+
+# ---------- 进度与取帧 ----------
+
+def shrink(img: np.ndarray, factor: int) -> np.ndarray:
+    """factor × factor 块平均（灰度图或带通道的图都行；边缘除不尽的部分丢掉）。"""
+    h, w = (img.shape[0] // factor) * factor, (img.shape[1] // factor) * factor
+    return img[:h, :w].reshape((h // factor, factor, w // factor, factor, *img.shape[2:])).mean(axis=(1, 3))
+
+
+def _coarse(pm: np.ndarray) -> np.ndarray:
+    """量进度用的粗尺度画面：4×4 块平均再模糊（等效 σ=PROGRESS_BLUR 原像素）。"""
+    return ndimage.gaussian_filter(shrink(pm, 4), (PROGRESS_BLUR / 4, PROGRESS_BLUR / 4, 0))
+
+
+def _project(f: np.ndarray, a: np.ndarray, c: np.ndarray, y_cut: int) -> float:
+    """粗尺度画面之间的进度投影（progress 的核心）。analyse 逐帧只留一份粗尺度画面，直接调它。"""
+    d = c - a
+    w = ((a[..., 3] > 0.5) | (c[..., 3] > 0.5))[..., None].astype(np.float32)
+    w[max(y_cut // 4, 0):] = 0.0
+    den = float((d * d * w).sum())
+    if den < 1e-9:
+        return 0.0
+    return float(np.clip(((f - a) * d * w).sum() / den, 0.0, 1.0))
+
+
+def progress(frame: np.ndarray, first: np.ndarray, last: np.ndarray, y_cut: int) -> float:
+    """帧在「首姿势 → 末姿势」之间的进度 0..1：把帧投影到 (末 - 首) 方向（最小二乘），
+    只统计颈线以上、首末姿势有不透明像素的区域；身体在三者里几乎相同，不贡献进度。
+
+    三者必须先配准到同一坐标，而且要先模糊：逐像素投影对几像素的残差非常敏感——有的视频里
+    整只猫大了 1~3%、下移 20px，躯干配准后头部仍有残差，不模糊时姿势明明到位了却只量出 0.67。"""
+    return _project(_coarse(frame), _coarse(first), _coarse(last), y_cut)
+
+
+# ---------- 成片 ----------
+
+def finish(pm: np.ndarray, crop: tuple, ext: str) -> np.ndarray:
+    """预乘 RGBA float → 非预乘 uint8：去远处碎块、近透明像素清零、裁剪；
+    WebP 有损编码前把颜色向透明区外扩，避免色度下采样在毛边拉出脏色。"""
+    a = pm[..., 3:4]
+    rgb = np.where(a > 1e-4, pm[..., :3] / np.maximum(a, 1e-4), 0.0)
+    u8 = np.round(np.concatenate([rgb, a], axis=-1) * 255).astype(np.uint8)
+    u8 = keep_largest_component(u8)
+    u8[..., 3] = np.where(u8[..., 3] < ALPHA_FLOOR, 0, u8[..., 3])
+    u8 = u8[crop[1]:crop[3], crop[0]:crop[2]]
+    if ext == "webp":
+        solid = u8[..., 3] > 200
+        if solid.any():
+            _, (iy, ix) = ndimage.distance_transform_edt(~solid, return_indices=True)
+            u8 = u8.copy()
+            u8[..., :3] = u8[iy, ix, :3]
+    return u8
+
+
+def write_clip(clip_dir: Path, frames: list, ext: str) -> None:
+    """写出一段片段（整目录重建，只碰本脚本自己产出的片段目录）。"""
+    if clip_dir.exists():
+        shutil.rmtree(clip_dir)
+    clip_dir.mkdir(parents=True)
+    for i, fr in enumerate(frames):
+        img = Image.fromarray(fr, "RGBA")
+        if ext == "webp":
+            img.save(clip_dir / f"frame_{i:03d}.webp", "WEBP", **WEBP_OPTS)
+        else:
+            img.save(clip_dir / f"frame_{i:03d}.png", "PNG")
+
+
+def contact_sheet(frames: list, cols: int, path: Path, tile_w: int = 220) -> None:
+    """预览图：若干帧等比缩小后铺在灰底上，方便入库前肉眼检查。"""
+    if not frames:
+        return
+    h, w = frames[0].shape[:2]
+    tw = tile_w
+    th = max(round(h * tw / w), 1)
+    rows = (len(frames) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * tw, rows * th), (154, 154, 154))
+    for i, fr in enumerate(frames):
+        tile = Image.fromarray(fr, "RGBA").resize((tw, th), Image.LANCZOS)
+        sheet.paste(tile, ((i % cols) * tw, (i // cols) * th), tile)
+    sheet.save(path)
+
+
+# ---------- 链：根图、视频分析、取帧 ----------
+
+def clear_watermark(rgb: np.ndarray) -> None:
+    """右下角水印框涂成纯绿（就地修改），抠像时随背景一起去掉。"""
+    h, w = rgb.shape[:2]
+    rgb[int(h * WATERMARK[1]):, int(w * WATERMARK[0]):] = (0.0, 1.0, 0.0)
+
+
+def load_root(path: Path) -> np.ndarray:
+    """根图 → float RGB 0..1（已清水印）。"""
+    rgb = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
+    clear_watermark(rgb)
+    return rgb
+
+
+def prep(raw: np.ndarray) -> np.ndarray:
+    """视频原始帧 → 清水印 → 抠绿 → 预乘 RGBA float。"""
+    rgb = raw.astype(np.float32) / 255.0
+    clear_watermark(rgb)
+    return premultiply(key_green(rgb))
+
+
+@dataclass
+class Stage:
+    """根图铺好的画布与配准模板：所有帧都对齐到它。
+    crop 是成品画布在画布里的位置，脚底锚点落在成品画布的水平正中。"""
+    plate: np.ndarray
+    shape: tuple
+    box: tuple
+    tpl: np.ndarray
+    y_cut: int
+    crop: tuple
+    anchor: tuple          # 脚底锚点（成品画布坐标）
+    head: tuple            # 猫头中心（成品画布坐标）
+
+    def place(self, pm: np.ndarray, k: float, dx: float, dy: float, rows: int = None) -> np.ndarray:
+        """源帧（视频分辨率）→ 画布：躯干按配准结果对齐到根图。rows 给定时只输出前 rows 行（量进度用）。"""
+        cx, cy = (self.box[0] + self.box[2]) / 2.0, (self.box[1] + self.box[3]) / 2.0
+        return place(pm, (cx, cy), k, (PAD_X + cx - dx, PAD_TOP + cy - dy),
+                     (rows, self.shape[1]) if rows else self.shape)
+
+
+def make_stage(root: np.ndarray, size: tuple) -> Stage:
+    """root：已缩到视频尺寸的根图 RGB；size：视频 (高, 宽)。"""
+    keyed = premultiply(key_green(root))
+    vh, vw = size
+    shape = (vh + PAD_TOP + PAD_BOTTOM, vw + 2 * PAD_X)
+    plate = place(keyed, (vw / 2, vh / 2), 1.0, (PAD_X + vw / 2, PAD_TOP + vh / 2), shape)
+    solid = plate[..., 3] > 0.5
+    rows = np.flatnonzero(solid.any(axis=1))
+    cols = np.flatnonzero(solid.any(axis=0))
+    height = rows[-1] - rows[0] + 1
+    y_cut = int(rows[0] + round(BODY_CUT * height))
+    box = body_box(plate, y_cut)
+    tpl = body_patch(keyed, box)
+    # 脚底锚点 = 爪子触地带（底部 8%）的中心；画布以它为水平中心，左右各留够转开的头的位置
+    foot = solid.copy()
+    foot[:int(rows[-1] - round(0.08 * height))] = False
+    foot_x = float(np.nonzero(foot)[1].mean())
+    half = int(np.ceil(max(foot_x - cols[0], cols[-1] + 1 - foot_x) + SIDE_MARGIN))
+    half = min(half, int(foot_x), shape[1] - int(foot_x) - 1)
+    x0, x1 = int(foot_x) - half, int(foot_x) + half
+    y0, y1 = max(int(rows[0]) - TOP_MARGIN, 0), int(rows[-1]) + 1 + BOTTOM_MARGIN
+    crop = (x0, y0, x1, y1)
+    # 头心 = 猫身上段 1/3（头和耳朵）的不透明区质心：只用来量光标方向，偏一点无妨
+    top = plate[..., 3].copy()
+    top[int(rows[0] + height / 3):] = 0.0
+    hy, hx = ndimage.center_of_mass(top)
+    return Stage(plate, shape, box, tpl, y_cut, crop,
+                 (round(foot_x - x0), y1 - y0), (round(float(hx) - x0), round(float(hy) - y0)))
+
+
+@dataclass
+class Clip:
+    """一段视频：原帧 + 逐帧分析。prog 是各帧在「首帧 → 末帧」之间的进度（0..1）。"""
+    name: str
+    raws: list
+    k: float
+    shifts: list
+    peaks: list
+    prog: list
+
+    def at(self, values) -> list:
+        """每个目标进度 → 首个达到它的帧号。进度先取单调包络：停顿、回摆不会倒放；
+        视频没走到的进度由最接近的帧顶住。"""
+        env = np.maximum.accumulate(np.asarray(self.prog, np.float64))
+        return np.clip(np.searchsorted(env, np.asarray(values, np.float64), side="left"),
+                       0, len(env) - 1).tolist()
+
+    def settled(self) -> int:
+        """首个“转到位”的帧号。"""
+        return self.at([SETTLED])[0]
+
+
+def analyse(name: str, video: Path, stage: Stage, fps: int = FPS) -> Clip:
+    """解码一遍：整段共用一个缩放（抽 3 帧全搜索取中位数），再逐帧求平移、量进度。
+    预乘后一帧 6MB 多，所以内存里只留原帧，取帧时再抠像。"""
+    raws = list(iter_frames(video, fps))
+    picks = sorted({0, len(raws) // 2, len(raws) - 1})
+    k = float(np.median([register(prep(raws[n]), stage.tpl, stage.box)[0] for n in picks]))
+    shifts, peaks, coarse = [], [], []
+    for raw in raws:
+        pm = prep(raw)
+        _, (dx, dy), peak = register(pm, stage.tpl, stage.box, k)
+        shifts.append((dx, dy))
+        peaks.append(peak)
+        coarse.append(_coarse(stage.place(pm, k, dx, dy, stage.y_cut + 1)))
+    shifts = smooth_shifts(shifts, SHIFT_SMOOTH)
+    prog = [_project(c, coarse[0], coarse[-1], stage.y_cut) for c in coarse]
+    return Clip(name, raws, k, shifts, peaks, prog)
+
+
+def materialize(clip: Clip, indices, stage: Stage, ext: str) -> list:
+    """取这些帧：抠像、按配准贴到画布、整段同一套白毛校色，裁成成品画布（uint8 非预乘）。"""
+    moved = [stage.place(prep(clip.raws[n]), clip.k, *clip.shifts[n]) for n in indices]
+    gain, off = fit_color(moved, stage.plate, stage.y_cut)
+    return [finish(tint(pm, gain, off), stage.crop, ext) for pm in moved]
+
+
+def save_first(clip: Clip, index: int, path: Path) -> None:
+    """把一帧原样（只清水印）存成 PNG，作为下一段视频的首帧。"""
+    rgb = clip.raws[index].astype(np.float32) / 255.0
+    clear_watermark(rgb)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray((rgb * 255).round().astype(np.uint8)).save(path)
+
+
+def adhesion(frame, node) -> float:
+    """两帧在都不透明处的平均色差（1/255）：一段视频的首帧和它拿去当首帧的那一帧差多少。"""
+    both = (frame[..., 3] > 200) & (node[..., 3] > 200)
+    if not both.any():
+        return 255.0
+    return float(np.abs(frame[..., :3].astype(np.float32) - node[..., :3].astype(np.float32))[both].mean())
+
+
+def seam_jobs(frames: list, node: np.ndarray, count: int) -> list:
+    """接缝用的变形任务（morph_job 的参数，不含 ext）。
+    frames 是紧挨某个结点的片段、从结点那一端数起：第 0 帧换成结点，第 1..count 帧是从结点变形到
+    视频自己的第 j 帧（比例 j/(count+1)）。生成器不会逐像素沿用给它的首帧——每段视频都把猫重画了一遍
+    （色差几 /255，脸型、耳朵大小跟着变），直接接上去，光标跨过结点时整只猫会跳一下；
+    交叉淡化则是双重曝光（两组眼睛、三只耳朵），所以要按光流变形。"""
+    return [(node, frames[j], (j / (count + 1),)) for j in range(1, min(count, len(frames) - 1) + 1)]
+
+
+def set_seam(target: list, flip: bool, node: np.ndarray, morphed: list) -> None:
+    """把接缝结果写回片段：结点端是 target 的第 0 帧（flip 时是最后一帧）。"""
+    for j, frame in enumerate([node, *morphed]):
+        target[len(target) - 1 - j if flip else j] = frame
+
+
+def describe(clip: Clip) -> str:
+    """一行摘要：帧数、进度、缩放、平移范围、配准峰值。"""
+    prog = np.asarray(clip.prog, np.float64)
+    back = float(np.max(np.maximum.accumulate(prog) - prog))          # 相对单调包络的最大回摆
+    xs, ys = [s[0] for s in clip.shifts], [s[1] for s in clip.shifts]
+    return (f"{len(clip.raws)} 帧，进度 {clip.prog[0]:.2f}→{clip.prog[-1]:.2f}（第 {clip.settled()} 帧到位"
+            f"{f'，回摆 {back:.2f}' if back > 0.02 else ''}），缩放 {clip.k:.4f}，"
+            f"平移 x {min(xs):+.1f}..{max(xs):+.1f} / y {min(ys):+.1f}..{max(ys):+.1f}，"
+            f"匹配峰值 ≥{min(clip.peaks):.2f}")
+
+
+# ---------- 中间行：光流对齐后混合 ----------
+
+def to_premultiplied(u8: np.ndarray) -> np.ndarray:
+    """成品帧（uint8 非预乘）→ 预乘 float，便于重采样与加权求和。"""
+    a = u8.astype(np.float32) / 255.0
+    a[..., :3] *= a[..., 3:4]
+    return a
+
+
+def _lum(pm: np.ndarray) -> np.ndarray:
+    """光流用的灰度图：预乘色铺在中灰底上，毛与背景的轮廓也成了可匹配的边缘。"""
+    rgb = pm[..., :3] + (1.0 - pm[..., 3:4]) * (154.0 / 255.0)
+    return rgb @ np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def _warp(pm: np.ndarray, f: np.ndarray, s: float) -> np.ndarray:
+    """把 pm 沿光流推进比例 s，即反向采样 pm(r − s·f)。
+    skimage 的 optical_flow_tvl1(A, B) 给的是 A 的像素在 B 里的“去向”（前向流），
+    反向采样时系数必须取负：取正号等于把两张图往相反方向拉，叠影反而更重。"""
+    rr, cc = np.indices(pm.shape[:2], np.float32)
+    coords = (rr - s * f[0], cc - s * f[1])
+    return np.stack([ndimage.map_coordinates(pm[..., c], coords, order=1, mode="constant", cval=0.0)
+                     for c in range(4)], axis=-1)
+
+
+def _flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """A → B 的前向光流（A 的像素在 B 里的去向），全分辨率坐标。
+    在缩小 FLOW_SCALE 倍的图上算，再双线性放大。实测与全分辨率等价：中间列合成的中间帧离真实帧
+    都是 6.5 /255，清晰度差 1~3%，而一次光流从 5 秒降到 1 秒。"""
+    from skimage.registration import optical_flow_tvl1     # 惰性导入：不用中间行时不依赖 scikit-image
+    la, lb = _lum(a), _lum(b)
+    f = optical_flow_tvl1(shrink(la, FLOW_SCALE), shrink(lb, FLOW_SCALE), **FLOW) * float(FLOW_SCALE)
+    rr, cc = np.indices(la.shape, np.float32)
+    coords = ((rr + 0.5) / FLOW_SCALE - 0.5, (cc + 0.5) / FLOW_SCALE - 0.5)      # 块中心对齐
+    return np.stack([ndimage.map_coordinates(c, coords, order=1, mode="nearest") for c in f])
+
+
+def morph_job(job):
+    """(a, b, steps, ext) → 中间帧列表（uint8 非预乘，与输入同尺寸）。
+    M_s ≈ (1−s)·A(r − s·f_AB) + s·B(r − (1−s)·f_BA)：两帧各推到中间位置后再混合，
+    对应的毛发、五官已经对齐，混合出来是清楚的单个头；s=0、1 就是原帧。
+    进程池的入口，所以参数打包成一个元组。"""
+    a_u8, b_u8, steps, ext = job
+    a, b = to_premultiplied(a_u8), to_premultiplied(b_u8)
+    fab, fba = _flow(a, b), _flow(b, a)
+    h, w = a.shape[:2]
+    return [finish(_warp(a, fab, s) * (1.0 - s) + _warp(b, fba, 1.0 - s) * s, (0, 0, w, h), ext)
+            for s in steps]
+
+
+def morph_all(jobs, ext: str) -> list:
+    """并行算 morph_job：一次光流约 1 秒且是单线程，全量两百多对按 CPU 物理核数分给多个进程。"""
+    if not jobs:
+        return []
+    jobs = [(*job, ext) for job in jobs]
+    workers = max(1, min(len(jobs), (os.cpu_count() or 2) // 2))     # 每个进程自带一份 numpy/scipy，别开满
+    with multiprocessing.Pool(workers) as pool:
+        return pool.map(morph_job, jobs)
+
+
+def with_mids(values) -> list:
+    """相邻两个数之间插入中点：[1, .5, 0] → [1, .75, .5, .25, 0]。"""
+    out = []
+    for a, b in zip(values, values[1:]):
+        out += [a, (a + b) / 2.0]
+    return out + [values[-1]]
+
+
+def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, idle_fps: int,
+          midrows: bool = True, export_first: bool = False, preview_only: bool = False) -> None:
+    """rows：各行（视频扫出来的真实行）在垂直链里的进度分数，自上而下，最后一个是 0（根图）；
+    pitch_labels：这些行的标称俯仰角，顺序同 rows，最后一个是 0。
+    midrows：在相邻两行之间合成中间行。export_first：只分析垂直链并导出各行首帧（生成行扫描之前用）；
+    preview_only：只写预览图，不动 out/。"""
+    rows = [float(v) for v in rows]
+    pitch_labels = [float(v) for v in pitch_labels]
+    if len(rows) < 2 or rows[-1] != 0.0 or any(a <= b for a, b in zip(rows, rows[1:])):
+        raise SystemExit("--rows 需要 2 个以上的递减分数，最后一个是 0")
+    if len(pitch_labels) != len(rows) or pitch_labels[-1] != 0.0 or any(a <= b for a, b in zip(pitch_labels, pitch_labels[1:])):
+        raise SystemExit("--pitches 需要 --rows 同样多的递减角度，最后一个是 0")
+    col_up = gen / "col_up.mp4"
+    if not col_up.exists():
+        raise SystemExit(f"缺少垂直链视频：{col_up}")
+    n_rows = len(rows)
+    has = {side: all((gen / f"row_{i}_{side}.mp4").exists() for i in range(n_rows)) for side in "rl"}
+
+    size = video_size(col_up)
+    stage = make_stage(fit(load_root(find(gen, "root")), size), size)
+    chain = analyse("col_up", col_up, stage)
+    node = chain.at(rows)                                   # 各行的中心结点在垂直链里的帧号
+    size_out = (stage.crop[2] - stage.crop[0], stage.crop[3] - stage.crop[1])
+    print(f"[ok] col_up: {describe(chain)}")
+    print(f"[ok] 画布 {size_out}，锚点 {stage.anchor}，头心 {stage.head}，颈线 y={stage.y_cut}，"
+          f"躯干块 {stage.box}；各行中心结点在垂直链的第 {node} 帧")
+    if export_first:
+        for i, n in enumerate(node[:-1]):
+            path = gen / "first" / f"row_{i}.png"
+            save_first(chain, n, path)
+            print(f"     第 {i} 行首帧（进度 {rows[i]:.2f}）→ {path}")
+        print(f"     最下一行（进度 0）直接用根图 {find(gen, 'root').name} 作首帧")
+        if not preview_only:
+            return
+    if not (has["r"] or has["l"]):
+        raise SystemExit("没有任何行扫描视频（row_<行号>_r / _l.mp4）")
+    for side in "rl":
+        if not has[side] and any((gen / f"row_{i}_{side}.mp4").exists() for i in range(n_rows)):
+            raise SystemExit(f"{side} 侧的行扫描视频不齐全：每一行都要有，或者都不生成")
+
+    fine = with_mids(rows) if midrows else list(rows)      # 细分行（真实行 + 中间行）的进度分数
+    pitches = with_mids(pitch_labels) if midrows else list(pitch_labels)
+    n_fine, stride = len(fine), 2 if midrows else 1
+    cols = 1 + 2 * has["r"] + 2 * has["l"]              # 中间列 + 每侧两个结点列
+    c0 = 2 if has["l"] else 0                              # 中间列的列号
+    step = N_FRAMES - 1                                    # 一段行扫描里结点到结点的帧数
+
+    # 中间列全部取自垂直链：每个细分行的中心结点、每一段细分行的垂直过渡都是真实帧
+    chain_v = [chain.at(np.linspace(fine[r], fine[r + 1], N_FRAMES)) for r in range(n_fine - 1)]
+    chain_idx = sorted({n for idx in chain_v for n in idx} | set(chain.at(fine[:-1])))
+    chain_frames = dict(zip(chain_idx, materialize(chain, chain_idx, stage, ext)))
+    root_frame = finish(stage.plate, stage.crop, ext)
+
+    row_nodes = [[None] * cols for _ in range(n_rows)]     # 真实行：各行各列的结点帧
+    row_h = [[None] * (cols - 1) for _ in range(n_rows)]   # 真实行：各列区间的 16 帧（左 → 右）
+    seams = []                                           # (从结点数起的帧, 要写回的片段, 是否倒着放, 结点)
+    for i in range(n_rows):
+        row_nodes[i][c0] = root_frame if i == n_rows - 1 else chain_frames[chain.at([rows[i]])[0]]
+    for i in range(n_rows):
+        for side in "rl":
+            if not has[side]:
+                continue
+            scan = analyse(f"row_{i}_{side}", gen / f"row_{i}_{side}.mp4", stage)
+            frames = materialize(scan, scan.at(np.linspace(0.0, 1.0, step * (SCAN_NODES - 1) + 1)), stage, ext)
+            gap = adhesion(frames[0], row_nodes[i][c0])
+            print(f"[ok] row_{i}_{side}: {describe(scan)}，首帧与行结点色差 {gap:.1f}/255"
+                  + ("  [warn] 首帧没被沿用，中间列旁用光流变形接上；脸型都变了的话建议重生成这段"
+                     if gap > ADHESION_WARN else ""))
+            # 行扫描从中间转向 side；片段方向一律 左 → 右，所以左侧的扫描要倒过来切
+            spans = ((c0, 0), (c0 + 1, step)) if side == "r" else ((c0 - 1, 0), (c0 - 2, step))
+            for c, start in spans:
+                part = frames[start:start + step + 1]     # 这一段的第 0 帧在中间列
+                row_h[i][c] = part if side == "r" else part[::-1]
+                if c in (c0, c0 - 1):                     # 紧挨中间列的那一段：稍后从行结点变形接过去
+                    seams.append((part, row_h[i][c], side == "l", row_nodes[i][c0]))
+            near, far = frames[step], frames[-1]
+            row_nodes[i][c0 + (1 if side == "r" else -1)] = near
+            row_nodes[i][c0 + (2 if side == "r" else -2)] = far
+
+    fine_nodes = [[None] * cols for _ in range(n_fine)]
+    fine_h = [[None] * (cols - 1) for _ in range(n_fine)]
+    for i in range(n_rows):
+        fine_nodes[i * stride], fine_h[i * stride] = row_nodes[i], row_h[i]
+    v = [[None] * cols for _ in range(n_fine - 1)]
+    for r in range(n_fine - 1):
+        v[r][c0] = [chain_frames[n] for n in chain_v[r]]
+    # 中间列最下面一段的另一头是根图结点，而垂直链的首帧是被生成器重画过的（实测色差 10.8/255，
+    # 耳朵大小、脸型都不同）：同样接缝，否则光标刚抬起一点，猫脸就换了一副样子
+    bottom = v[n_fine - 2][c0]
+    seams.append((bottom[::-1], bottom, True, root_frame))
+    if seams:
+        jobs = [job for f, _, _, n in seams for job in seam_jobs(f, n, SEAM_FRAMES)]
+        print(f"[..] 接缝：{len(jobs)} 帧用光流变形从结点过渡到视频自己的帧")
+        results = iter(morph_all(jobs, ext))
+        for frames, target, flip, node in seams:
+            set_seam(target, flip, node, [next(results)[0] for _ in seam_jobs(frames, node, SEAM_FRAMES)])
+
+    # 中间行：结点 = 上下两行同一列的结点对齐混合；水平过渡 = 上下两行同一位置的两帧对齐混合；
+    # 中间列以外的垂直过渡 = 同一对结点从 0 到 1 的对齐混合（中间列用垂直链的真实帧）
+    plan, jobs = [], []
+    for i in range(n_rows - 1 if midrows else 0):
+        r = i * stride + 1
+        fine_nodes[r][c0] = chain_frames[chain.at([fine[r]])[0]]
+        fine_h[r] = [[None] * N_FRAMES for _ in range(cols - 1)]
+        for c in range(cols):
+            if c != c0:
+                plan.append(("node", r, c))
+                jobs.append((row_nodes[i][c], row_nodes[i + 1][c], np.linspace(0.0, 1.0, 2 * N_FRAMES - 1)))
+        for c in range(cols - 1):
+            for j in range(1, N_FRAMES - 1):
+                plan.append(("h", r, c, j))
+                jobs.append((row_h[i][c][j], row_h[i + 1][c][j], (0.5,)))
+    if jobs:
+        print(f"[..] 合成中间行：{len(jobs)} 对帧各算一次双向光流")
+        for key, frames in zip(plan, morph_all(jobs, ext)):
+            if key[0] == "node":
+                _, r, c = key
+                fine_nodes[r][c] = frames[N_FRAMES - 1]
+                v[r - 1][c], v[r][c] = frames[:N_FRAMES], frames[N_FRAMES - 1:]
+            else:
+                _, r, c, j = key
+                fine_h[r][c][j] = frames[0]
+    for r in range(stride - 1, n_fine - 1, stride):       # 中间行的水平过渡，两端接上这一行的结点
+        for c in range(cols - 1):
+            fine_h[r][c][0], fine_h[r][c][-1] = fine_nodes[r][c], fine_nodes[r][c + 1]
+
+    clips, preview = {}, {}
+    for r in range(n_fine):
+        for c in range(cols):
+            clips[f"k_{r}_{c}"], preview[f"k_{r}_{c}"] = [fine_nodes[r][c]], fine_nodes[r][c]
+            if c < cols - 1:
+                clips[f"h_{r}_{c}"], preview[f"h_{r}_{c}"] = fine_h[r][c], fine_h[r][c][N_FRAMES // 2]
+            if r < n_fine - 1 and v[r][c] is not None:
+                clips[f"v_{c}_{r}"], preview[f"v_{c}_{r}"] = v[r][c], v[r][c][N_FRAMES // 2]
+
+    loops = {}
+    for name, clip_name, kind in (("idle_loop", "idle_v2", "loop"), ("pet_react", "pet_react_v2", "once")):
+        video = gen / f"{name}.mp4"
+        if not video.exists():
+            print(f"[skip] 未找到 {video.name}，保留原有剪辑")
+            continue
+        clip = analyse(name, video, stage, idle_fps)
+        frames = materialize(clip, range(len(clip.raws)), stage, ext)
+        loops[clip_name] = (frames, kind)
+        print(f"[ok] {name}: {len(clip.raws)} 帧 @ {idle_fps}fps，缩放 {clip.k:.4f}，"
+              f"匹配峰值 ≥{min(clip.peaks):.2f}，首帧与根图色差 {adhesion(frames[0], root_frame):.1f}/255")
+
+    # ---------- 预览与写出 ----------
+    yaws = [y * yaw_max for y in ((-1.0, -0.5) if has["l"] else ()) + (0.0,) + ((0.5, 1.0) if has["r"] else ())]
+    pitches = [float(p) for p in pitches]
+    contact_sheet([fine_nodes[r][c] for r in range(n_fine) for c in range(cols)],
+                  cols, gen / "preview_nodes.png", tile_w=200)
+    contact_sheet([preview[f"h_{r}_{c}"] for r in range(n_fine) for c in range(cols - 1)],
+                  max(cols - 1, 1), gen / "preview_scan.png", tile_w=200)
+    contact_sheet([chain_frames[n] for n in chain_idx[::4]] + [root_frame], 9,
+                  gen / "preview_chain.png", tile_w=150)
+    contact_sheet([fr for frames, _ in loops.values() for fr in frames[::6]], 9,
+                  gen / "preview_loops.png", tile_w=150)
+    if preview_only:
+        print(f"[ok] 仅预览：{len(clips)} 个片段，{len(loops)} 段循环 → {gen / 'preview_*.png'}")
+        return
+
+    gaze_dir = out / "gaze"
+    for cid, frames in sorted(clips.items()):
+        write_clip(gaze_dir / cid, frames, ext)
+    for stale in sorted(p for p in gaze_dir.iterdir() if p.is_dir() and p.name not in clips):
+        shutil.rmtree(stale)                               # 上一版素材的片段，manifest 里不再引用
+    for clip_name, (frames, _) in loops.items():
+        write_clip(out / clip_name, frames, ext)
+
+    mpath = out / "manifest.json"
+    manifest = json.loads(mpath.read_text("utf-8")) if mpath.exists() else {"clips": {}}
+    manifest["gaze"] = {"dir": "gaze", "ext": ext, "yaws": yaws, "pitches": pitches,
+                        "size": list(size_out), "anchor": list(stage.anchor), "head": list(stage.head),
+                        "clips": {cid: len(frames) for cid, frames in clips.items()}}
+    for clip_name, (frames, kind) in loops.items():
+        manifest["clips"][clip_name] = {"dir": clip_name, "frames": len(frames), "fps": idle_fps,
+                                        "kind": kind, "ring_entry": 0, "facing": "front",
+                                        "size": list(size_out), "anchor": list(stage.anchor), "ext": ext}
+    tmp = mpath.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(mpath)
+    print(f"[ok] 网格 {n_fine} 行 × {cols} 列，{len(clips)} 个片段，循环剪辑 {list(loops)} → {out}")
+
+
+def main():
+    p = argparse.ArgumentParser(description="链式姿态带素材链：根图 + 首帧接上一段真实帧的视频 → 透明序列帧")
+    p.add_argument("--gen", default="raw/pose_grid/gen2", help="生成素材目录（root.* / col_up / row_* / idle_loop / pet_react）")
+    p.add_argument("--out", default="assets", help="素材库根目录（项目内）")
+    p.add_argument("--rows", default=",".join(str(r) for r in DEFAULT_ROWS),
+                   help="各行（视频扫出来的行）在垂直链里的进度分数，自上而下，最后一个是 0（默认 5 行）")
+    p.add_argument("--pitches", default=",".join(str(v) for v in DEFAULT_PITCHES),
+                   help="各真实行的标称俯仰角（度），顺序同 --rows，最后一个是 0；中间行取相邻两行的中点")
+    p.add_argument("--yaw-max", type=float, default=75.0, help="行扫描尽头那一点的标称偏航角（度）")
+    p.add_argument("--format", choices=["webp", "png"], default="webp", help="序列帧格式（Qt 需带 WebP 插件）")
+    p.add_argument("--idle-fps", type=int, default=12, help="待机 / 摸摸视频的抽帧帧率")
+    p.add_argument("--no-midrows", dest="midrows", action="store_false",
+                   help="不合成中间行（行数减半、素材更小，但停在两行之间会有叠影）")
+    p.add_argument("--export-first", action="store_true", help="只分析垂直链，导出各行行扫描的首帧")
+    p.add_argument("--preview-only", action="store_true", help="只写预览图，不动素材库")
+    a = p.parse_args()
+    build(inside(a.gen), inside(a.out), [float(v) for v in a.rows.split(",")],
+          [float(v) for v in a.pitches.split(",")], a.yaw_max,
+          a.format, a.idle_fps, a.midrows, a.export_first, a.preview_only)
+
+
+if __name__ == "__main__":
+    main()

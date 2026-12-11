@@ -204,7 +204,7 @@ MiMi/
    ```bash
    python tools/build_pose_chain.py --export-first    # 分析抬头那段，导出各行转头视频的首帧
    # ……用导出的首帧生成 14 段转头视频……
-   python tools/build_pose_chain.py                   # 抠像 → 配准 → 取帧 → 接缝 → 合成中间行 → 入库（约 10 分钟）
+   python tools/build_pose_chain.py                   # 抠像 → 配准 → 取帧 → 接缝 → 合成中间行 → 入库（约 15 分钟）
    ```
 
 3. 处理结果写进 `assets/gaze/`、`assets/idle_v2/`、`assets/pet_react_v2/` 并在 `manifest.json` 登记 `gaze` 段，重新 `python main.py` 即生效。先看 `raw/pose_grid/gen2/preview_*.png` 确认再入库。日志里每段视频一行；`[warn]` 表示生成器没有沿用给它的首帧（管线会在结点处用光流变形接上），连脸型都变了的才建议重生成那一段。

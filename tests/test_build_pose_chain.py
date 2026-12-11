@@ -494,6 +494,48 @@ def test_morph_job_puts_features_halfway():
     assert abs(centre(out[0]) - centre(a)) < 0.5 and abs(centre(out[2]) - centre(b)) < 0.5
 
 
+def textured_u8(shape=(60, 60)) -> np.ndarray:
+    """上半幅不透明、带纹理的成片帧（uint8 RGBA），下半幅透明。纹理的粗细接近成片里的毛发（周期几个像素）。"""
+    tex = ndimage.gaussian_filter(np.random.default_rng(3).random(shape), 1.2)
+    tex = (tex - tex.min()) / (tex.max() - tex.min())
+    u8 = np.zeros((*shape, 4), np.uint8)
+    top = shape[0] // 2
+    u8[:top, :, :3] = (tex[:top][..., None] * 180 + 40).astype(np.uint8)
+    u8[:top, :, 3] = 255
+    return u8
+
+
+def test_match_sharpness_restores_detail_lost_to_blurring():
+    sharp = textured_u8()
+    blurred = sharp.copy()
+    blurred[..., :3] = np.stack([ndimage.gaussian_filter(sharp[..., c], 0.8) for c in range(3)], -1).round().astype(np.uint8)
+    assert bpc.detail(blurred) < 0.7 * bpc.detail(sharp)
+    out = bpc.match_sharpness(blurred, bpc.detail(sharp))                # 偏糊：锐化回去
+    assert abs(bpc.detail(out) - bpc.detail(sharp)) < 0.1 * bpc.detail(sharp)
+    softer = bpc.match_sharpness(sharp, bpc.detail(blurred))             # 偏锐：往模糊里掺
+    assert abs(bpc.detail(softer) - bpc.detail(blurred)) < 0.05 * bpc.detail(blurred)
+    assert bpc.match_sharpness(sharp, bpc.detail(sharp)) is sharp        # 已经差不多：原样返回
+    flat = np.full((60, 60, 4), 255, np.uint8)
+    assert bpc.match_sharpness(flat, 5.0) is flat                        # 纯色块调不动：原样返回
+
+
+def test_morph_job_levels_synthetic_frames_with_their_sources():
+    pytest.importorskip("skimage")
+    a = textured_u8()
+    b = np.roll(a, 6, axis=1)                                           # 同一只“猫”横移 6px
+    da, db = bpc.detail(a), bpc.detail(b)
+    out = bpc.morph_job((a, b, (0.0, 0.5, 1.0), 1.0, "png"))
+    target = (da + db) / 2.0
+    assert abs(bpc.detail(out[1]) - target) < 0.10 * target             # 合成中间行：向两帧看齐
+    plain = bpc.finish(bpc.blend(bpc.to_premultiplied(a), bpc.to_premultiplied(b), 0.5, 0.0), (0, 0, 60, 60), "png")
+    assert bpc.detail(plain) < 0.8 * target                             # 不对齐的话，两帧直接平均就是糊的
+    seam = bpc.morph_job((a, b, (0.2,), 0.0, "png"))[0]                 # 接缝也对齐：目标是视频自己那一帧的清晰度
+    goal = db                                                            # 目标是视频自己那一帧的清晰度，不看结点那一头
+    assert abs(bpc.detail(seam) - goal) < 0.10 * goal
+    assert bpc.match_sharpness(a, db * 0.5, soften=False) is a           # 接缝只锐化不模糊：已经比目标锐的原样返回
+    assert np.abs(out[0].astype(int) - a).max() <= 1 and np.abs(out[2].astype(int) - b).max() <= 1   # 两端仍是原帧
+
+
 # ---------- 整条流水线 ----------
 
 def write_video(path, frames) -> None:
@@ -542,8 +584,8 @@ def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys
     assert g["pitches"] == [40.0, 20.0, 0.0]              # 中间行取相邻两行的中点
     assert len(g["clips"]) == 15 + 12 + 10 and g["ext"] == "png"
     assert all(g["clips"][f"k_{r}_{c}"] == 1 for r in range(3) for c in range(5))
-    assert all(g["clips"][f"h_{r}_{c}"] == 16 for r in range(3) for c in range(4))
-    assert all(g["clips"][f"v_{c}_{r}"] == 16 for c in range(5) for r in range(2))     # 每一列都有垂直过渡
+    assert all(g["clips"][f"h_{r}_{c}"] == bpc.H_FRAMES for r in range(3) for c in range(4))     # 水平过渡：逐帧取，帧数多
+    assert all(g["clips"][f"v_{c}_{r}"] == bpc.N_FRAMES for c in range(5) for r in range(2))     # 每一列都有垂直过渡
     assert all((out / "gaze" / cid / f"frame_{i:03d}.png").exists()
                for cid, n in g["clips"].items() for i in range(n))
     assert not stale.exists()
@@ -554,12 +596,13 @@ def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys
     def same(x, y):
         return float(np.abs(x - y).mean()) < 4.0
 
+    last = bpc.H_FRAMES - 1
     for r in range(3):                                    # 左侧扫描从中间转向左，切片后方向是 左 → 右
-        assert same(load(f"h_{r}_0", 0), load(f"k_{r}_0")) and same(load(f"h_{r}_0", 15), load(f"k_{r}_1"))
-        assert same(load(f"h_{r}_3", 0), load(f"k_{r}_3")) and same(load(f"h_{r}_3", 15), load(f"k_{r}_4"))
+        assert same(load(f"h_{r}_0", 0), load(f"k_{r}_0")) and same(load(f"h_{r}_0", last), load(f"k_{r}_1"))
+        assert same(load(f"h_{r}_3", 0), load(f"k_{r}_3")) and same(load(f"h_{r}_3", last), load(f"k_{r}_4"))
     for r in (0, 2):                                      # 紧挨中间列的片段从行结点起步，不是从视频首帧
         assert np.array_equal(load(f"h_{r}_2", 0), load(f"k_{r}_2"))
-        assert np.array_equal(load(f"h_{r}_1", 15), load(f"k_{r}_2"))
+        assert np.array_equal(load(f"h_{r}_1", last), load(f"k_{r}_2"))
     assert np.array_equal(load("v_2_1", 15), load("k_2_2"))               # 中间列最下面一段同样从根图结点起步
     assert same(load("v_2_0", 0), load("k_0_2")) and same(load("v_2_0", 15), load("k_1_2"))   # 垂直过渡自上而下
     assert same(load("v_0_1", 0), load("k_1_0")) and same(load("v_0_1", 15), load("k_2_0"))

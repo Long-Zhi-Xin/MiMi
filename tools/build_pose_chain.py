@@ -8,12 +8,15 @@
    只把躯干配准到根图上，猫不会在画面里滑动。
 3. 结点处按光流变形接缝。生成器不会逐像素沿用给它的首帧——每段视频都把猫重画了一遍（色差几 /255，
    脸型、耳朵大小跟着变；垂直链的首帧离根图 10.8/255）。紧挨结点的片段，前几帧从结点变形到视频自己的帧：
-   直接接上去光标跨过结点时整只猫会跳一下，交叉淡化则是双重曝光。
+   直接接上去光标跨过结点时整只猫会跳一下，交叉淡化则是双重曝光。变形出来的这几帧会发虚，
+   清晰度对齐到视频自己那一帧（结点可能是比视频帧锐得多的根图，不能当目标）。
 4. 视频转到哪里，网格就到哪里：按“本段首帧 → 末帧”的进度等间隔取帧，不要求停在指定角度。
 5. 行与行之间用光流对齐后混合，合成中间行（默认开）：两行只差一点俯仰，直接交叉淡化会叠出两只耳朵；
    先把两帧按光流推到中间位置再混合，中间帧是清楚的单个头，接近真实过渡帧。不用多生成视频。
    混合时轮廓取两帧的交集（见 blend）：上下两行遮挡关系变了的位置（远侧耳朵在一行露出、在另一行被挡住）
    以露出得少的那一帧为准，是实心的；透明度直接平均会得到半透明的重影。
+   混合出来的帧比来源糊（实测只剩真实帧的 55%），所以每一帧的清晰度都对齐到两个来源帧的平均，
+   不然光标上下移动时猫头一清楚一糊。
    局限：合不出“逐渐露出来”的过程，耳朵在哪两行之间消失，中间行就按没有算；真实行越密过渡越短。
    行差得大的格子（脸型都变了）靠光流也对不齐，想更准就多生成几行真实行（--rows 给更多分数）。
 
@@ -53,7 +56,9 @@ except ImportError:                      # 直接作为脚本运行（python too
 ROOT = Path(__file__).resolve().parent.parent
 
 FPS = 24                                 # 生成视频的帧率
-N_FRAMES = 16                            # 每个列 / 行区间输出的帧数（含两端结点）
+N_FRAMES = 16                            # 每个行区间（垂直过渡片）输出的帧数（含两端结点）
+H_FRAMES = 32                            # 每个列区间（水平过渡片）输出的帧数（含两端结点）：行线上的转头是逐帧取的，
+                                         # 帧少了头一格一格跳（16 帧时每帧 2.5°）；一段行扫描里本来就有 70 多帧可用
 SCAN_NODES = 3                           # 每段行扫描给出的结点数：中间 → 半程 → 尽头
 DEFAULT_ROWS = (1.0, 0.875, 0.75, 0.625, 0.5, 0.25, 0.0)
 DEFAULT_PITCHES = (80.0, 67.5, 55.0, 42.5, 30.0, 12.0, 0.0)   # 各真实行的标称俯仰角（度，目测估计），只给光标映射当刻度
@@ -76,6 +81,7 @@ SEAM_FRAMES = 4                          # 紧挨结点的片段，前几帧从�
 PROGRESS_BLUR = 8.0                      # 量进度前先把画面模糊掉的像素数（源帧坐标），见 _coarse
 FLOW = dict(attachment=15.0, tightness=0.3, num_warp=10, num_iter=10, prefilter=True)   # TV-L1 光流参数
 FLOW_SCALE = 2                           # 光流在缩小 2 倍的图上算再放大：精度不变，快 5 倍（见 _flow）
+SHARP_SIGMA = 1.2                        # 清晰度对齐的模糊半径（像素）：重采样糊掉的就是一两个像素（见 match_sharpness）
 WEBP_OPTS = dict(quality=90, alpha_quality=100, method=4, use_sharp_yuv=True)
 
 
@@ -324,12 +330,17 @@ def progress(frame: np.ndarray, first: np.ndarray, last: np.ndarray, y_cut: int)
 
 # ---------- 成片 ----------
 
+def to_u8(pm: np.ndarray) -> np.ndarray:
+    """预乘 RGBA float → 非预乘 uint8（不裁剪、不清理）。"""
+    a = pm[..., 3:4]
+    rgb = np.where(a > 1e-4, pm[..., :3] / np.maximum(a, 1e-4), 0.0)
+    return np.round(np.concatenate([rgb, a], axis=-1) * 255).astype(np.uint8)
+
+
 def finish(pm: np.ndarray, crop: tuple, ext: str) -> np.ndarray:
     """预乘 RGBA float → 非预乘 uint8：去远处碎块、近透明像素清零、裁剪；
     WebP 有损编码前把颜色向透明区外扩，避免色度下采样在毛边拉出脏色。"""
-    a = pm[..., 3:4]
-    rgb = np.where(a > 1e-4, pm[..., :3] / np.maximum(a, 1e-4), 0.0)
-    u8 = np.round(np.concatenate([rgb, a], axis=-1) * 255).astype(np.uint8)
+    u8 = to_u8(pm)
     u8 = keep_largest_component(u8)
     u8[..., 3] = np.where(u8[..., 3] < ALPHA_FLOOR, 0, u8[..., 3])
     u8 = u8[crop[1]:crop[3], crop[0]:crop[2]]
@@ -593,17 +604,66 @@ def blend(wa: np.ndarray, wb: np.ndarray, s: float, solid: float = 0.0) -> np.nd
     return out
 
 
+def detail(u8: np.ndarray) -> float:
+    """清晰度：上半身不透明像素亮度的拉普拉斯能量（×1e4）。只量身体内部（往里收两圈），轮廓的软硬不算。
+    合成帧是两帧对齐后混合、再按光流重采样的，实测只有来源真实帧的 55%。"""
+    solid = ndimage.binary_erosion(u8[..., 3] > 250, iterations=2)
+    solid[u8.shape[0] // 2:] = False
+    if solid.sum() < 200:
+        return 0.0
+    lum = u8[..., :3].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+    return float((ndimage.laplace(lum)[solid] ** 2).mean() * 1e4 / 255.0 ** 2)
+
+
+def match_sharpness(u8: np.ndarray, target: float, soften: bool = True) -> np.ndarray:
+    """把一帧的清晰度（detail）调到 target：偏糊就做非锐化掩模，偏锐就往模糊里掺一点（soften=False 时不掺）。
+    两帧混合出来的帧都比来源糊——重采样了一次，两遍画的毛发细节又平均掉了——对齐之后整张网格软硬一致；
+    不然光标上下移动时猫头一清楚一糊，跨过结点时还会看到一张发虚的脸。
+    在预乘空间里四个通道一起调，毛边不会出色晕。调不动的（纯色块）原样返回。"""
+    cur = detail(u8)
+    if target <= 0.0 or cur <= 0.0 or abs(cur - target) <= 0.04 * target:
+        return u8
+    if cur > target and not soften:
+        return u8
+    pm = to_premultiplied(u8)
+    soft = np.stack([ndimage.gaussian_filter(pm[..., c], SHARP_SIGMA) for c in range(4)], axis=-1)
+
+    def render(amount: float) -> np.ndarray:
+        out = np.clip(pm + amount * (pm - soft), 0.0, 1.0)          # amount < 0 就是往模糊里掺
+        out[..., :3] = np.minimum(out[..., :3], out[..., 3:4])      # 预乘色不能比透明度大
+        return to_u8(out)
+
+    lo, hi = -0.8, 1.6                                             # 二分：清晰度随 amount 单调上升
+    for _ in range(10):
+        mid = (lo + hi) / 2.0
+        lo, hi = (mid, hi) if detail(render(mid)) < target else (lo, mid)
+    return render((lo + hi) / 2.0)
+
+
 def morph_job(job):
     """(a, b, steps, solid, ext) → 中间帧列表（uint8 非预乘，与输入同尺寸）。
     M_s ≈ (1−s)·A(r − s·f_AB) + s·B(r − (1−s)·f_BA)：两帧各推到中间位置后再混合，
     对应的毛发、五官已经对齐，混合出来是清楚的单个头；s=0、1 就是原帧。
     solid：轮廓是否取交集（合成中间行 1.0，接缝 0.0，见 blend）。
+    中间帧的清晰度向来源看齐（match_sharpness），两端仍是原帧，行线上不跳：
+    - 合成中间行：目标按 s 在两帧的清晰度之间插值。实测不对齐的话只剩真实帧的 55%，光标上下移动时猫头一清楚一糊。
+    - 接缝：目标是视频自己那一帧的清晰度，只锐化不模糊。接缝是结点和视频自己那一帧的混合，两遍画的毛发
+      细节对不上，平均出来发虚——紧挨中间列的那几帧原本是整张网格里最糊的。不能拿结点那一头当目标：
+      最下面一行的结点是根图，比视频帧锐好几倍，按位置插值会把接缝帧锐化到旁边真实帧的两三倍。
     进程池的入口，所以参数打包成一个元组。"""
     a_u8, b_u8, steps, solid, ext = job
     a, b = to_premultiplied(a_u8), to_premultiplied(b_u8)
+    da, db = detail(a_u8), detail(b_u8)
     fab, fba = _flow(a, b), _flow(b, a)
     h, w = a.shape[:2]
-    return [finish(blend(_warp(a, fab, s), _warp(b, fba, 1.0 - s), s, solid), (0, 0, w, h), ext)
+
+    def target(s: float) -> float:                 # 两端（s=0、1）就是原帧，不对齐
+        if s <= 0.0 or s >= 1.0:
+            return 0.0
+        return (1.0 - s) * da + s * db if solid else db
+
+    return [match_sharpness(finish(blend(_warp(a, fab, s), _warp(b, fba, 1.0 - s), s, solid), (0, 0, w, h), ext),
+                            target(s), soften=bool(solid))
             for s in steps]
 
 
@@ -672,7 +732,7 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     n_fine, stride = len(fine), 2 if midrows else 1
     cols = 1 + 2 * has["r"] + 2 * has["l"]              # 中间列 + 每侧两个结点列
     c0 = 2 if has["l"] else 0                              # 中间列的列号
-    step = N_FRAMES - 1                                    # 一段行扫描里结点到结点的帧数
+    step = H_FRAMES - 1                                    # 一段行扫描里结点到结点的帧数
 
     # 中间列全部取自垂直链：每个细分行的中心结点、每一段细分行的垂直过渡都是真实帧
     chain_v = [chain.at(np.linspace(fine[r], fine[r + 1], N_FRAMES)) for r in range(n_fine - 1)]
@@ -681,7 +741,7 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     root_frame = finish(stage.plate, stage.crop, ext)
 
     row_nodes = [[None] * cols for _ in range(n_rows)]     # 真实行：各行各列的结点帧
-    row_h = [[None] * (cols - 1) for _ in range(n_rows)]   # 真实行：各列区间的 16 帧（左 → 右）
+    row_h = [[None] * (cols - 1) for _ in range(n_rows)]   # 真实行：各列区间的 H_FRAMES 帧（左 → 右）
     seams = []                                           # (从结点数起的帧, 要写回的片段, 是否倒着放, 结点)
     for i in range(n_rows):
         row_nodes[i][c0] = root_frame if i == n_rows - 1 else chain_frames[chain.at([rows[i]])[0]]
@@ -731,13 +791,13 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     for i in range(n_rows - 1 if midrows else 0):
         r = i * stride + 1
         fine_nodes[r][c0] = chain_frames[chain.at([fine[r]])[0]]
-        fine_h[r] = [[None] * N_FRAMES for _ in range(cols - 1)]
+        fine_h[r] = [[None] * H_FRAMES for _ in range(cols - 1)]
         for c in range(cols):
             if c != c0:
                 plan.append(("node", r, c))
                 jobs.append((row_nodes[i][c], row_nodes[i + 1][c], np.linspace(0.0, 1.0, 2 * N_FRAMES - 1), 1.0))
         for c in range(cols - 1):
-            for j in range(1, N_FRAMES - 1):
+            for j in range(1, H_FRAMES - 1):
                 plan.append(("h", r, c, j))
                 jobs.append((row_h[i][c][j], row_h[i + 1][c][j], (0.5,), 1.0))
     if jobs:
@@ -759,7 +819,7 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
         for c in range(cols):
             clips[f"k_{r}_{c}"], preview[f"k_{r}_{c}"] = [fine_nodes[r][c]], fine_nodes[r][c]
             if c < cols - 1:
-                clips[f"h_{r}_{c}"], preview[f"h_{r}_{c}"] = fine_h[r][c], fine_h[r][c][N_FRAMES // 2]
+                clips[f"h_{r}_{c}"], preview[f"h_{r}_{c}"] = fine_h[r][c], fine_h[r][c][H_FRAMES // 2]
             if r < n_fine - 1 and v[r][c] is not None:
                 clips[f"v_{c}_{r}"], preview[f"v_{c}_{r}"] = v[r][c], v[r][c][N_FRAMES // 2]
 

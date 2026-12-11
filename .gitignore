@@ -1,15 +1,21 @@
 # 原始素材与中间产物不入库（体积大）
 raw/
 frames/
+generated-videos/
 
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 
 # 运行时生成
 config.json
 needs.json
+
+# AI 助手 / 插件的本地状态
+.mimosa/
+.video_agent/
 
 # 打包产物
 dist/

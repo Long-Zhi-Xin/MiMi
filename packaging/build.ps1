@@ -1,4 +1,4 @@
-# MiMi 打包脚本：在 packaging/ 目录下运行（或任意位置直接执行本文件）
+﻿# MiMi 打包脚本：在 packaging/ 目录下运行（或任意位置直接执行本文件）
 # 产出：dist/MiMi/（exe + _internal + assets + 使用说明.txt）和发布 zip
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot

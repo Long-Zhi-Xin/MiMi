@@ -26,7 +26,7 @@
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/<owner>/MiMi.git
+git clone https://github.com/Long-Zhi-Xin/MiMi.git
 cd MiMi
 
 # 2. 创建虚拟环境（推荐）

@@ -69,7 +69,7 @@ MiMi 是一个基于 **PySide6 (Qt6)** 的 Windows 桌面宠物应用。屏幕�
 
 ```bash
 # 1. 克隆
-git clone https://github.com/<owner>/MiMi.git
+git clone https://github.com/Long-Zhi-Xin/MiMi.git
 cd MiMi
 
 # 2. 创建并激活虚拟环境

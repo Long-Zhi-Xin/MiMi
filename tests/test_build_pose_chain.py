@@ -1,7 +1,8 @@
 """链式姿态带素材链（tools/build_pose_chain.py）：纯函数 + 合成视频跑通整条流水线。
 
-成片的好坏靠预览图人工检查；这里保证结构正确：片段方向、行列顺序、manifest、中间行落在两行正中，
+成片的好坏靠预览图人工检查；这里保证结构正确：片段方向、行列顺序、manifest、中间行铺满两个真实行之间，
 以及光流变形的方向——方向反了叠影只会更重，不会报错。"""
+import io
 import json
 import shutil
 import subprocess
@@ -355,6 +356,15 @@ def test_clip_at_follows_monotone_envelope():
     assert clip.at(0.9) == 5                                            # 标量也行；没走到的进度由末帧顶住
 
 
+def test_clip_at_never_repeats_a_frame_when_the_video_stalls():
+    """视频中途停了一下：相邻的目标进度落进同一帧，原样输出就是一张重复帧，光标扫过去头卡一下。"""
+    clip = bpc.Clip("x", [], 1.0, [], [], [0.0, 0.2, 0.2, 0.2, 0.2, 0.6, 1.0])
+    got = clip.at(np.linspace(0.0, 1.0, 6))
+    assert got == [0, 1, 3, 4, 5, 6]                                     # 严格递增，重复的那一对摊到前后帧上
+    assert clip.at([0.0, 0.2, 0.2]) == [0, 1, 2]
+    assert clip.at([0.3, 0.25, 0.4]) == [5, 5, 5]                       # 不是非降的进度：只按包络查，不保证递增
+
+
 def test_adhesion_measures_mean_colour_gap():
     a = np.zeros((4, 4, 4), np.uint8)
     a[..., 3] = 255
@@ -404,9 +414,37 @@ def test_shrink_averages_blocks_for_gray_and_rgba():
     assert bpc.shrink(np.ones((5, 5), np.float32), 2).shape == (2, 2)        # 除不尽的边丢掉
 
 
-def test_with_mids_inserts_midpoints():
-    assert bpc.with_mids([1.0, 0.5, 0.0]) == [1.0, 0.75, 0.5, 0.25, 0.0]
-    assert bpc.with_mids([1.0, 0.0]) == [1.0, 0.5, 0.0]
+def test_subdivide_inserts_evenly_spaced_values():
+    assert bpc.subdivide([1.0, 0.5, 0.0], [2, 1]) == [1.0, 0.75, 0.5, 0.0]
+    assert np.allclose(bpc.subdivide([40.0, 0.0], [4]), [40.0, 30.0, 20.0, 10.0, 0.0])
+    assert bpc.subdivide([1.0, 0.0], [1]) == [1.0, 0.0]
+
+
+def test_subdivs_targets_the_pitch_step():
+    assert bpc.subdivs([40.0, 0.0], 2.0) == [20]
+    assert bpc.subdivs([30.0, 12.0, 0.0], 2.0) == [9, 6]               # 四舍五入到整格
+    assert bpc.subdivs([10.0, 9.0], 2.0) == [1]                        # 不到一格：至少 1
+
+
+def test_shot_holds_encoded_bytes_and_morph_job_can_encode(tmp_path):
+    """中间行成片上千帧：子进程里直接编码，主进程只留字节；数组和 Shot 在流水线里可以混着用。"""
+    u8 = textured_u8((20, 30))
+    data = bpc.encode(u8, "png")
+    assert isinstance(data, bytes) and np.array_equal(bpc.Shot(data).array, u8)
+    assert bpc.as_array(u8) is u8 and np.array_equal(bpc.as_array(bpc.Shot(data)), u8)
+    assert bpc.shot(bpc.Shot(data), "png").data == data and bpc.shot(data, "png").data == data
+    bpc.write_clip(tmp_path / "c", [bpc.Shot(data), u8], "png")
+    for i in range(2):
+        assert np.array_equal(np.asarray(Image.open(tmp_path / "c" / f"frame_{i:03d}.png").convert("RGBA")), u8)
+
+    pytest.importorskip("skimage")
+    a = textured_u8()
+    b = np.roll(a, 6, axis=1)
+    plain = bpc.morph_job((a, b, (0.0, 0.5, 1.0), 1.0, "png"))
+    packed = bpc.morph_job((bpc.shot(a, "png"), bpc.shot(b, "png"), (0.0, 0.5, 1.0), 1.0, "png", True))
+    assert all(isinstance(fr, bytes) for fr in packed)
+    back = np.asarray(Image.open(io.BytesIO(packed[1])).convert("RGBA"))
+    assert np.abs(back.astype(int) - plain[1].astype(int)).max() == 0    # PNG 无损：编码前后是同一帧
 
 
 def test_to_premultiplied():
@@ -457,7 +495,7 @@ def test_blend_fades_disputed_parts_out_before_the_midrow():
 
 
 def shifted_squares() -> tuple:
-    """两帧里同一个方块右移 32px：深色方块和中灰底对比明显，内部再放两块亮纹理给光流跟踪"""
+    """两帧里同一个方块右移 32px：深色方块和白底对比明显，内部再放两块亮纹理给光流跟踪"""
     a, b = np.zeros((160, 200, 4), np.uint8), np.zeros((160, 200, 4), np.uint8)
     for img, x0 in ((a, 40), (b, 72)):
         img[50:110, x0:x0 + 60] = (40, 40, 40, 255)
@@ -556,16 +594,26 @@ def make_library(gen, n: int = 24) -> None:
                         [cat_frame(round(span * t / (n - 1)), dy + 2) for t in range(n)])
 
 
-def average_morph(jobs, ext):
-    """morph_all 的替身：不配准、直接按比例混合。光流本身另测，这里只看网格结构。"""
-    return [[np.rint(a.astype(np.float32) * (1.0 - s) + b.astype(np.float32) * s).astype(np.uint8)
-             for s in steps] for a, b, steps, _ in jobs]
+def average_morph(jobs, ext, **_):
+    """morph_all 的替身：不配准、直接按比例混合（输入可能是编码好的 Shot，和真的 morph_job 一样先解码）。
+    光流本身另测，这里只看网格结构。"""
+    out = []
+    for a, b, steps, _ in jobs:
+        a, b = bpc.as_array(a), bpc.as_array(b)
+        out.append([np.rint(a.astype(np.float32) * (1.0 - s) + b.astype(np.float32) * s).astype(np.uint8)
+                    for s in steps])
+    return out
 
 
 def eyes(img: np.ndarray) -> tuple:
     """两只眼睛白点的平均 (x, y)。"""
     ys, xs = np.nonzero((img[..., :3] > 235).all(axis=-1) & (img[..., 3] > 200))
     return float(xs.mean()), float(ys.mean())
+
+
+def top(img: np.ndarray) -> int:
+    """颈线以上最上面的不透明行（头的顶边）。"""
+    return int(np.nonzero(img[:150, :, 3] > 0)[0].min())
 
 
 @requires_ffmpeg
@@ -577,15 +625,17 @@ def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys
     stale.mkdir(parents=True)
     (stale / "frame_000.png").write_bytes(b"stale")       # 上一版素材留下的片段
     monkeypatch.setattr(bpc, "morph_all", average_morph)
-    bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12)
+    bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12,
+              pitch_step=10.0)
 
     g = json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]
+    rows = 5                                               # 40° 的真实行区间按 10° 分成 4 格
     assert g["yaws"] == [-60.0, -30.0, 0.0, 30.0, 60.0]
-    assert g["pitches"] == [40.0, 20.0, 0.0]              # 中间行取相邻两行的中点
-    assert len(g["clips"]) == 15 + 12 + 10 and g["ext"] == "png"
-    assert all(g["clips"][f"k_{r}_{c}"] == 1 for r in range(3) for c in range(5))
-    assert all(g["clips"][f"h_{r}_{c}"] == bpc.H_FRAMES for r in range(3) for c in range(4))     # 水平过渡：逐帧取，帧数多
-    assert all(g["clips"][f"v_{c}_{r}"] == bpc.N_FRAMES for c in range(5) for r in range(2))     # 每一列都有垂直过渡
+    assert g["pitches"] == pytest.approx([40.0, 30.0, 20.0, 10.0, 0.0])
+    assert len(g["clips"]) == rows * 5 + rows * 4 and g["ext"] == "png"
+    assert not any(cid.startswith("v_") for cid in g["clips"])           # 行够密了，不再要垂直过渡片
+    assert all(g["clips"][f"k_{r}_{c}"] == 1 for r in range(rows) for c in range(5))
+    assert all(g["clips"][f"h_{r}_{c}"] == bpc.H_FRAMES for r in range(rows) for c in range(4))     # 水平过渡：逐帧取，帧数多
     assert all((out / "gaze" / cid / f"frame_{i:03d}.png").exists()
                for cid, n in g["clips"].items() for i in range(n))
     assert not stale.exists()
@@ -597,20 +647,21 @@ def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys
         return float(np.abs(x - y).mean()) < 4.0
 
     last = bpc.H_FRAMES - 1
-    for r in range(3):                                    # 左侧扫描从中间转向左，切片后方向是 左 → 右
+    for r in range(rows):                                  # 左侧扫描从中间转向左，切片后方向是 左 → 右
         assert same(load(f"h_{r}_0", 0), load(f"k_{r}_0")) and same(load(f"h_{r}_0", last), load(f"k_{r}_1"))
         assert same(load(f"h_{r}_3", 0), load(f"k_{r}_3")) and same(load(f"h_{r}_3", last), load(f"k_{r}_4"))
-    for r in (0, 2):                                      # 紧挨中间列的片段从行结点起步，不是从视频首帧
+    for r in (0, rows - 1):                                # 真实行：紧挨中间列的片段从行结点起步，不是从视频首帧
         assert np.array_equal(load(f"h_{r}_2", 0), load(f"k_{r}_2"))
         assert np.array_equal(load(f"h_{r}_1", last), load(f"k_{r}_2"))
-    assert np.array_equal(load("v_2_1", 15), load("k_2_2"))               # 中间列最下面一段同样从根图结点起步
-    assert same(load("v_2_0", 0), load("k_0_2")) and same(load("v_2_0", 15), load("k_1_2"))   # 垂直过渡自上而下
-    assert same(load("v_0_1", 0), load("k_1_0")) and same(load("v_0_1", 15), load("k_2_0"))
-    for r in (0, 2):                                      # 真实行从左到右，头越来越靠右，半程结点在正中
-        xs = [eyes(load(f"k_{r}_{c}"))[0] for c in range(5)]     # （中间行的结点来自不配准的替身，不查）
+    for r in (0, rows - 1):                                # 真实行从左到右，头越来越靠右，半程结点在正中
+        xs = [eyes(load(f"k_{r}_{c}"))[0] for c in range(5)]
         assert xs == sorted(xs) and abs(xs[1] - (xs[0] + xs[2]) / 2) < 3
-    ys = [eyes(load(f"k_{r}_2"))[1] for r in range(3)]    # 中间列自上而下，中间行落在两行正中
-    assert ys[0] < ys[1] < ys[2] and abs((ys[1] - ys[0]) - (ys[2] - ys[1])) < 4
+    for c in (1, 3):                                       # 中间行自上而下越来越靠下行。替身是线性混合：
+        xs = np.nonzero(load(f"k_0_{c}")[20:40, :, 3] > 250)[1]                # 上行的头比下行高 40px，最上面一截只有上行有，
+        tops = [float(load(f"k_{r}_{c}")[30, xs.min():xs.max() + 1, 3].mean()) for r in range(rows - 1)]
+        assert tops == pytest.approx([255, 191, 128, 64], abs=2)              # 那里的不透明度就是 1 − s
+    tops = [top(load(f"k_{r}_2")) for r in range(rows)]   # 中间列自上而下；最下面一格从根图接缝过来，只保证越来越低
+    assert tops == sorted(set(tops))
     assert "首帧与行结点色差" in capsys.readouterr().out
 
 
@@ -625,9 +676,9 @@ def test_build_without_midrows_and_export_first(tmp_path, monkeypatch):
     assert np.abs(first - cat_frame(0, -40)).mean() < 6 and not out.exists()      # 只导出首帧，不动素材库
     bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12,
               midrows=False)
-    clips = json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]["clips"]
-    assert len(clips) == 10 + 8 + 1 and "v_2_0" in clips and "v_0_0" not in clips  # 只有中间列有垂直过渡
-    assert json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]["pitches"] == [40.0, 0.0]
+    g = json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]
+    assert len(g["clips"]) == 2 * 5 + 2 * 4 and not any(cid.startswith("v_") for cid in g["clips"])
+    assert g["pitches"] == [40.0, 0.0]
 
 
 @requires_ffmpeg

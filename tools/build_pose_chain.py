@@ -13,20 +13,24 @@
 4. 视频转到哪里，网格就到哪里：按“本段首帧 → 末帧”的进度等间隔取帧，不要求停在指定角度。
 5. 行与行之间用光流对齐后混合，合成中间行（默认开）：两行只差一点俯仰，直接交叉淡化会叠出两只耳朵；
    先把两帧按光流推到中间位置再混合，中间帧是清楚的单个头，接近真实过渡帧。不用多生成视频。
-   混合时轮廓取两帧的交集（见 blend）：上下两行遮挡关系变了的位置（远侧耳朵在一行露出、在另一行被挡住）
-   以露出得少的那一帧为准，是实心的；透明度直接平均会得到半透明的重影。
+   每个真实行区间按 --pitch-step 等分成若干格（默认约 2° 一行），同一对上下帧的各个中间行一次算完，
+   光流只算一遍。行要密是因为运行时把相邻两行叠化显示，而两帧的毛发细节在像素级并不相关：
+   行距 6° 时叠化出来眼睛、耳朵是双影；行距 2° 时和真实行分不出差别。
+   混合时轮廓往两帧的交集靠（见 blend）：上下两行遮挡关系变了的位置（远侧耳朵在一行露出、在另一行被挡住），
+   从区间正中起以露出得少的那一帧为准；透明度直接平均到正中还是半透明的重影。
    混合出来的帧比来源糊（实测只剩真实帧的 55%），所以每一帧的清晰度都对齐到两个来源帧的平均，
    不然光标上下移动时猫头一清楚一糊。
-   局限：合不出“逐渐露出来”的过程，耳朵在哪两行之间消失，中间行就按没有算；真实行越密过渡越短。
+   局限：合不出“逐渐露出来”的过程。耳朵在哪两行之间隐没，紧挨露出那一行的头三个中间行里它还是半透明的
+   （那一行独有的轮廓在这几行里约 65% → 35% → 20%），之后就完全不见，靠近另一行时也不会冒回来；真实行越密淡得越快。
    行差得大的格子（脸型都变了）靠光流也对不齐，想更准就多生成几行真实行（--rows 给更多分数）。
 
 输入（默认 raw/pose_grid/gen2/）：
     root.png                根图：平视正前，网格中心结点
-    col_up.mp4              首帧 = 根图，头从平视抬到最高。中间列的垂直链，各行的中心结点都取自它
+    col_up.mp4              首帧 = 根图，头从平视抬到最高。中间列的垂直链，各行在中间列的结点都取自它
     row_<i>_r.mp4 / _l.mp4  首帧 = 第 i 行在 col_up 里的那一帧（--export-first 导出），头转向画面右 / 左侧
     idle_loop.mp4 / pet_react.mp4   可选：首帧 = 根图的待机 / 摸摸视频
 输出：
-    gaze/<片段>/frame_NNN.webp   k_行_列 结点 / h_行_列区间 水平过渡 / v_列_行区间 垂直过渡
+    gaze/<片段>/frame_NNN.webp   k_行_列 结点 / h_行_列区间 水平过渡
     idle_v2/ pet_react_v2/
     manifest.json 的 "gaze" 段
 
@@ -35,6 +39,7 @@
 """
 import argparse
 import importlib.util
+import io
 import json
 import multiprocessing
 import os
@@ -56,9 +61,9 @@ except ImportError:                      # 直接作为脚本运行（python too
 ROOT = Path(__file__).resolve().parent.parent
 
 FPS = 24                                 # 生成视频的帧率
-N_FRAMES = 16                            # 每个行区间（垂直过渡片）输出的帧数（含两端结点）
 H_FRAMES = 32                            # 每个列区间（水平过渡片）输出的帧数（含两端结点）：行线上的转头是逐帧取的，
                                          # 帧少了头一格一格跳（16 帧时每帧 2.5°）；一段行扫描里本来就有 70 多帧可用
+PITCH_STEP = 2.0                         # 相邻两行的目标俯仰间隔（度）：每个真实行区间按它等分（见 subdivs）
 SCAN_NODES = 3                           # 每段行扫描给出的结点数：中间 → 半程 → 尽头
 DEFAULT_ROWS = (1.0, 0.875, 0.75, 0.625, 0.5, 0.25, 0.0)
 DEFAULT_PITCHES = (80.0, 67.5, 55.0, 42.5, 30.0, 12.0, 0.0)   # 各真实行的标称俯仰角（度，目测估计），只给光标映射当刻度
@@ -82,7 +87,7 @@ PROGRESS_BLUR = 8.0                      # 量进度前先把画面模糊掉的�
 FLOW = dict(attachment=15.0, tightness=0.3, num_warp=10, num_iter=10, prefilter=True)   # TV-L1 光流参数
 FLOW_SCALE = 2                           # 光流在缩小 2 倍的图上算再放大：精度不变，快 5 倍（见 _flow）
 SHARP_SIGMA = 1.2                        # 清晰度对齐的模糊半径（像素）：重采样糊掉的就是一两个像素（见 match_sharpness）
-WEBP_OPTS = dict(quality=90, alpha_quality=100, method=4, use_sharp_yuv=True)
+WEBP_OPTS = dict(quality=80, alpha_quality=100, method=4, use_sharp_yuv=True)   # 80：比 90 小三成，1:1 看 39dB，显示尺寸下分不出
 
 
 # ---------- 路径与解码 ----------
@@ -353,12 +358,47 @@ def finish(pm: np.ndarray, crop: tuple, ext: str) -> np.ndarray:
     return u8
 
 
+class Shot:
+    """编码好的一帧成片（WebP / PNG 字节）。解码后一帧 1.1MB，几千帧放不进内存；
+    合成出来的中间行在子进程里直接编码，主进程只留字节（约 20KB），写预览时才解码。"""
+    __slots__ = ("data",)
+
+    def __init__(self, data: bytes):
+        self.data = data
+
+    @property
+    def array(self) -> np.ndarray:
+        return np.asarray(Image.open(io.BytesIO(self.data)).convert("RGBA"))
+
+
+def encode(frame: np.ndarray, ext: str) -> bytes:
+    """成片帧（uint8 非预乘 RGBA）→ 编码后的字节。"""
+    buf = io.BytesIO()
+    Image.fromarray(frame, "RGBA").save(buf, "WEBP" if ext == "webp" else "PNG",
+                                        **(WEBP_OPTS if ext == "webp" else {}))
+    return buf.getvalue()
+
+
+def shot(frame, ext: str) -> Shot:
+    """数组和 Shot 都收：数组先编码（ext）。"""
+    if isinstance(frame, Shot):
+        return frame
+    return Shot(frame if isinstance(frame, bytes) else encode(frame, ext))
+
+
+def as_array(frame) -> np.ndarray:
+    return frame.array if isinstance(frame, Shot) else frame
+
+
 def write_clip(clip_dir: Path, frames: list, ext: str) -> None:
     """写出一段片段（整目录重建，只碰本脚本自己产出的片段目录）。"""
     if clip_dir.exists():
         shutil.rmtree(clip_dir)
     clip_dir.mkdir(parents=True)
     for i, fr in enumerate(frames):
+        if isinstance(fr, Shot):                   # 已经编码过：原样落盘
+            (clip_dir / f"frame_{i:03d}.{ext}").write_bytes(fr.data)
+            continue
         img = Image.fromarray(fr, "RGBA")
         if ext == "webp":
             img.save(clip_dir / f"frame_{i:03d}.webp", "WEBP", **WEBP_OPTS)
@@ -366,18 +406,25 @@ def write_clip(clip_dir: Path, frames: list, ext: str) -> None:
             img.save(clip_dir / f"frame_{i:03d}.png", "PNG")
 
 
-def contact_sheet(frames: list, cols: int, path: Path, tile_w: int = 220) -> None:
-    """预览图：若干帧等比缩小后铺在灰底上，方便入库前肉眼检查。"""
+def contact_sheet(frames: list, cols: int, path: Path, tile_w: int = 220, block: int = None) -> None:
+    """预览图：若干帧等比缩小后铺在灰底上，方便入库前肉眼检查。frames 里可以混着 Shot。
+    按 cols 一行排下来；给了 block 就每 block 行算一组、各组左右并排（几十行的网格不至于排成一条细长图）。"""
+    frames = [as_array(fr) for fr in frames]
     if not frames:
         return
     h, w = frames[0].shape[:2]
     tw = tile_w
     th = max(round(h * tw / w), 1)
-    rows = (len(frames) + cols - 1) // cols
-    sheet = Image.new("RGB", (cols * tw, rows * th), (154, 154, 154))
+    cols = max(cols, 1)
+    per = cols * block if block else len(frames)           # 每组最多几个格子
+    groups = (len(frames) + per - 1) // per
+    rows = (min(len(frames), per) + cols - 1) // cols
+    gap = 6
+    sheet = Image.new("RGB", (groups * cols * tw + (groups - 1) * gap, rows * th), (154, 154, 154))
     for i, fr in enumerate(frames):
+        g, k = divmod(i, per)
         tile = Image.fromarray(fr, "RGBA").resize((tw, th), Image.LANCZOS)
-        sheet.paste(tile, ((i % cols) * tw, (i // cols) * th), tile)
+        sheet.paste(tile, (g * (cols * tw + gap) + (k % cols) * tw, (k // cols) * th), tile)
     sheet.save(path)
 
 
@@ -453,6 +500,25 @@ def make_stage(root: np.ndarray, size: tuple) -> Stage:
                  (round(foot_x - x0), y1 - y0), (round(float(hx) - x0), round(float(hy) - y0)))
 
 
+def _spaced(want: np.ndarray, n: int) -> np.ndarray:
+    """非降的帧号 → 严格递增：各位置尽量少挪，且都落在 0..n-1 里（want 的个数不超过 n）。
+    按进度取帧时，相邻两个目标常落进同一帧（视频在这里停了一下），原样输出就是一张重复帧：
+    光标扫过去时头卡一下、再跨一大步（实测最下面一行 127 步里有 11 步是重复的）。
+    做法：令 y_k = want_k - k，对 y 做保序回归（相邻的违反对合并取均值），拟合值单调不减；
+    加回 k 就是严格递增的帧号，而且总偏移最小——重复的那一对被摊到前后两帧上，不再有原地不动的。"""
+    k = np.arange(len(want))
+    y = np.clip(want - k, 0, n - len(want))        # 第 k 个位置只能取 k .. n-1-(len-1-k)
+    means, counts = [], []
+    for yi in y:
+        v, w = float(yi), 1
+        while means and means[-1] > v:             # 前一个池的均值更大：违反对，合并
+            m, c = means.pop(), counts.pop()
+            v, w = (m * c + v * w) / (c + w), c + w
+        means.append(v)
+        counts.append(w)
+    return np.rint(np.repeat(means, counts)).astype(np.int64) + k
+
+
 @dataclass
 class Clip:
     """一段视频：原帧 + 逐帧分析。prog 是各帧在「首帧 → 末帧」之间的进度（0..1）。"""
@@ -464,11 +530,15 @@ class Clip:
     prog: list
 
     def at(self, values) -> list:
-        """每个目标进度 → 首个达到它的帧号。进度先取单调包络：停顿、回摆不会倒放；
-        视频没走到的进度由最接近的帧顶住。"""
+        """每个目标进度 → 帧号。进度先取单调包络：停顿、回摆不会倒放；视频没走到的进度由最接近的帧顶住。
+        给的是一串非降的进度（取帧都是这样）时，帧号还保证严格递增（见 _spaced）。"""
         env = np.maximum.accumulate(np.asarray(self.prog, np.float64))
-        return np.clip(np.searchsorted(env, np.asarray(values, np.float64), side="left"),
-                       0, len(env) - 1).tolist()
+        v = np.asarray(values, np.float64)
+        idx = np.searchsorted(env, np.atleast_1d(v), side="left")
+        if len(idx) > 1 and len(idx) <= len(env) and np.all(np.diff(np.atleast_1d(v)) >= 0):
+            idx = _spaced(idx, len(env))
+        idx = np.clip(idx, 0, len(env) - 1)
+        return int(idx[0]) if np.ndim(values) == 0 else idx.tolist()
 
     def settled(self) -> int:
         """首个“转到位”的帧号。"""
@@ -553,8 +623,11 @@ def to_premultiplied(u8: np.ndarray) -> np.ndarray:
 
 
 def _lum(pm: np.ndarray) -> np.ndarray:
-    """光流用的灰度图：预乘色铺在中灰底上，毛与背景的轮廓也成了可匹配的边缘。"""
-    rgb = pm[..., :3] + (1.0 - pm[..., 3:4]) * (154.0 / 255.0)
+    """光流用的灰度图：预乘色铺在白底上，毛与背景的轮廓也成了可匹配的边缘。
+    底色要离毛的亮度远。这只猫的虎斑毛亮度接近中灰，铺在中灰底上轮廓几乎没有对比度，光流跟着头的大轮廓走、
+    跟不上耳尖这类小特征（取交集后中间行里就没了）。实测改成白底：30 对结点在中间位置两半的差异
+    6.9 → 5.9 /255，中间列合成的中间行离真实过渡帧 3.80 → 3.64（黑底 3.62，和白底打平）。"""
+    rgb = pm[..., :3] + (1.0 - pm[..., 3:4])
     return rgb @ np.array([0.299, 0.587, 0.114], np.float32)
 
 
@@ -570,8 +643,8 @@ def _warp(pm: np.ndarray, f: np.ndarray, s: float) -> np.ndarray:
 
 def _flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """A → B 的前向光流（A 的像素在 B 里的去向），全分辨率坐标。
-    在缩小 FLOW_SCALE 倍的图上算，再双线性放大。实测与全分辨率等价：中间列合成的中间帧离真实帧
-    都是 6.5 /255，清晰度差 1~3%，而一次光流从 5 秒降到 1 秒。"""
+    在缩小 FLOW_SCALE 倍的图上算，再双线性放大。实测与全分辨率等价：中间列合成的中间行离真实过渡帧
+    3.64 对 3.66 /255，而一次光流从 5 秒降到 1 秒。"""
     from skimage.registration import optical_flow_tvl1     # 惰性导入：只导出首帧（--export-first）时用不到 scikit-image
     la, lb = _lum(a), _lum(b)
     f = optical_flow_tvl1(shrink(la, FLOW_SCALE), shrink(lb, FLOW_SCALE), **FLOW) * float(FLOW_SCALE)
@@ -588,8 +661,9 @@ def blend(wa: np.ndarray, wb: np.ndarray, s: float, solid: float = 0.0) -> np.nd
     solid=1：中间帧取交集，透明度 = aA^(1−s)·aB^s；往两端过渡回平均，力度 = [4s(1−s)]²。
     合成中间行用这个——上下两行是两个姿势，一帧有毛、另一帧是背景的地方是遮挡关系变了（猫转头时
     远侧耳朵在一行露出、在另一行被挡住），正中间取平均是半透明的重影，取交集则以露出得少的那一帧为准，
-    是实心的。但垂直过渡片里不能每一帧都取交集：耳朵会在真实行旁边一步消失（实测透明度 0.29 → 0.99），
-    所以靠近真实行的那半格里让它照常渐隐，到中间行已经完全不见；力度沿 s 平滑变化，不会跳。"""
+    是实心的。但不能每一帧都取交集：耳朵会在真实行旁边一步消失（旧版垂直过渡片实测透明度 0.29 → 0.99），
+    所以靠近真实行的那半格里让它照常渐隐（紧挨露出耳朵那一行的头三个中间行里它还是半透明的，
+    约 65% → 35% → 20%），到正中已经不见，另一头也不会冒回来；力度沿 s 平滑变化，不会跳。"""
     if solid == 0.0:
         return wa * (1.0 - s) + wb * s
     aa, bb = wa[..., 3:4], wb[..., 3:4]
@@ -641,9 +715,11 @@ def match_sharpness(u8: np.ndarray, target: float, soften: bool = True) -> np.nd
 
 
 def morph_job(job):
-    """(a, b, steps, solid, ext) → 中间帧列表（uint8 非预乘，与输入同尺寸）。
+    """(a, b, steps, solid, ext[, encode]) → 中间帧列表（与输入同尺寸）。
     M_s ≈ (1−s)·A(r − s·f_AB) + s·B(r − (1−s)·f_BA)：两帧各推到中间位置后再混合，
     对应的毛发、五官已经对齐，混合出来是清楚的单个头；s=0、1 就是原帧。
+    同一对帧要合成几个中间行时把各行的 s 一起放进 steps：光流只算一遍。
+    a、b 是成片帧（uint8 非预乘）或 Shot；encode 为真时返回编码后的字节，否则返回 uint8 帧。
     solid：轮廓是否取交集（合成中间行 1.0，接缝 0.0，见 blend）。
     中间帧的清晰度向来源看齐（match_sharpness），两端仍是原帧，行线上不跳：
     - 合成中间行：目标按 s 在两帧的清晰度之间插值。实测不对齐的话只剩真实帧的 55%，光标上下移动时猫头一清楚一糊。
@@ -651,7 +727,8 @@ def morph_job(job):
       细节对不上，平均出来发虚——紧挨中间列的那几帧原本是整张网格里最糊的。不能拿结点那一头当目标：
       最下面一行的结点是根图，比视频帧锐好几倍，按位置插值会把接缝帧锐化到旁边真实帧的两三倍。
     进程池的入口，所以参数打包成一个元组。"""
-    a_u8, b_u8, steps, solid, ext = job
+    a_u8, b_u8, steps, solid, ext = job[:5]
+    a_u8, b_u8 = as_array(a_u8), as_array(b_u8)
     a, b = to_premultiplied(a_u8), to_premultiplied(b_u8)
     da, db = detail(a_u8), detail(b_u8)
     fab, fba = _flow(a, b), _flow(b, a)
@@ -662,37 +739,50 @@ def morph_job(job):
             return 0.0
         return (1.0 - s) * da + s * db if solid else db
 
-    return [match_sharpness(finish(blend(_warp(a, fab, s), _warp(b, fba, 1.0 - s), s, solid), (0, 0, w, h), ext),
-                            target(s), soften=bool(solid))
-            for s in steps]
+    out = [match_sharpness(finish(blend(_warp(a, fab, s), _warp(b, fba, 1.0 - s), s, solid), (0, 0, w, h), ext),
+                           target(s), soften=bool(solid))
+           for s in steps]
+    return [encode(fr, ext) for fr in out] if len(job) > 5 and job[5] else out
 
 
-def morph_all(jobs, ext: str) -> list:
-    """并行算 morph_job：一次光流约 1 秒且是单线程，全量两百多对按 CPU 物理核数分给多个进程。"""
+def morph_all(jobs, ext: str, encode: bool = True, workers: int = None) -> list:
+    """并行算 morph_job：一次光流约 1 秒且是单线程，全量上千对按 CPU 物理核数分给多个进程。
+    encode：结果在子进程里编码成字节（中间行成片上千帧，主进程只留字节）；接缝那几十帧要回写进数组，传 False。"""
     if not jobs:
         return []
     if importlib.util.find_spec("skimage") is None:       # 缺依赖时别让人去读进程池里的堆栈
         raise SystemExit("接缝和合成中间行要用 scikit-image 算光流，请先安装：pip install scikit-image")
-    jobs = [(*job, ext) for job in jobs]
-    workers = max(1, min(len(jobs), (os.cpu_count() or 2) // 2))     # 每个进程自带一份 numpy/scipy，别开满
-    with multiprocessing.Pool(workers) as pool:
-        return pool.map(morph_job, jobs)
+    jobs = [(*job, ext, encode) for job in jobs]
+    workers = workers or max(1, (os.cpu_count() or 2) // 2)     # 每个进程自带一份 numpy/scipy，别开满
+    with multiprocessing.Pool(min(workers, len(jobs))) as pool:
+        out = []
+        for n, res in enumerate(pool.imap(morph_job, jobs), 1):   # 一对一对地取：任务重，别攒成大块
+            out.append(res)
+            if len(jobs) >= 50 and (n % 50 == 0 or n == len(jobs)):
+                print(f"     {n}/{len(jobs)}", flush=True)
+        return out
 
 
-def with_mids(values) -> list:
-    """相邻两个数之间插入中点：[1, .5, 0] → [1, .75, .5, .25, 0]。"""
-    out = []
-    for a, b in zip(values, values[1:]):
-        out += [a, (a + b) / 2.0]
-    return out + [values[-1]]
+def subdivide(values, subs) -> list:
+    """相邻两个值之间插入等分的中间值：([1, 0], [4]) → [1, .75, .5, .25, 0]。subs 是每个区间的格数。"""
+    out = [values[0]]
+    for a, b, n in zip(values, values[1:], subs):
+        out += list(np.linspace(a, b, n + 1)[1:])
+    return out
+
+
+def subdivs(pitch_labels, pitch_step: float) -> list:
+    """每个真实行区间分成几格：让相邻两行相差 pitch_step 度左右（四舍五入，至少 1 格）。"""
+    return [max(1, round((hi - lo) / pitch_step)) for hi, lo in zip(pitch_labels, pitch_labels[1:])]
 
 
 def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, idle_fps: int,
-          midrows: bool = True, export_first: bool = False, preview_only: bool = False) -> None:
+          midrows: bool = True, export_first: bool = False, preview_only: bool = False,
+          pitch_step: float = PITCH_STEP, workers: int = None) -> None:
     """rows：各行（视频扫出来的真实行）在垂直链里的进度分数，自上而下，最后一个是 0（根图）；
     pitch_labels：这些行的标称俯仰角，顺序同 rows，最后一个是 0。
-    midrows：在相邻两行之间合成中间行。export_first：只分析垂直链并导出各行首帧（生成行扫描之前用）；
-    preview_only：只写预览图，不动 out/。"""
+    midrows：在相邻两行之间合成中间行，行距 pitch_step 度左右。export_first：只分析垂直链并导出各行首帧
+    （生成行扫描之前用）；preview_only：只写预览图，不动 out/。workers：算光流的进程数。"""
     rows = [float(v) for v in rows]
     pitch_labels = [float(v) for v in pitch_labels]
     if len(rows) < 2 or rows[-1] != 0.0 or any(a <= b for a, b in zip(rows, rows[1:])):
@@ -727,16 +817,17 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
         if not has[side] and any((gen / f"row_{i}_{side}.mp4").exists() for i in range(n_rows)):
             raise SystemExit(f"{side} 侧的行扫描视频不齐全：每一行都要有，或者都不生成")
 
-    fine = with_mids(rows) if midrows else list(rows)      # 细分行（真实行 + 中间行）的进度分数
-    pitches = with_mids(pitch_labels) if midrows else list(pitch_labels)
-    n_fine, stride = len(fine), 2 if midrows else 1
+    subs = subdivs(pitch_labels, pitch_step) if midrows else [1] * (n_rows - 1)   # 每个真实行区间分成几格
+    fine = subdivide(rows, subs)                           # 细分行（真实行 + 中间行）的进度分数，自上而下
+    pitches = subdivide(pitch_labels, subs)
+    n_fine = len(fine)
+    real = [sum(subs[:i]) for i in range(n_rows)]          # 各真实行在细分行里的行号
     cols = 1 + 2 * has["r"] + 2 * has["l"]              # 中间列 + 每侧两个结点列
     c0 = 2 if has["l"] else 0                              # 中间列的列号
     step = H_FRAMES - 1                                    # 一段行扫描里结点到结点的帧数
 
-    # 中间列全部取自垂直链：每个细分行的中心结点、每一段细分行的垂直过渡都是真实帧
-    chain_v = [chain.at(np.linspace(fine[r], fine[r + 1], N_FRAMES)) for r in range(n_fine - 1)]
-    chain_idx = sorted({n for idx in chain_v for n in idx} | set(chain.at(fine[:-1])))
+    # 中间列的结点全部取自垂直链：每个细分行的中心结点都是真实帧
+    chain_idx = sorted(set(chain.at(fine[:-1])))
     chain_frames = dict(zip(chain_idx, materialize(chain, chain_idx, stage, ext)))
     root_frame = finish(stage.plate, stage.crop, ext)
 
@@ -769,59 +860,64 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     fine_nodes = [[None] * cols for _ in range(n_fine)]
     fine_h = [[None] * (cols - 1) for _ in range(n_fine)]
     for i in range(n_rows):
-        fine_nodes[i * stride], fine_h[i * stride] = row_nodes[i], row_h[i]
-    v = [[None] * cols for _ in range(n_fine - 1)]
-    for r in range(n_fine - 1):
-        v[r][c0] = [chain_frames[n] for n in chain_v[r]]
-    # 中间列最下面一段的另一头是根图结点，而垂直链的首帧是被生成器重画过的（实测色差 10.8/255，
+        fine_nodes[real[i]], fine_h[real[i]] = row_nodes[i], row_h[i]
+    # 中间列最下面几行的结点取自垂直链，而垂直链的开头是被生成器重画过的根图（实测色差 10.8/255，
     # 耳朵大小、脸型都不同）：同样接缝，否则光标刚抬起一点，猫脸就换了一副样子
-    bottom = v[n_fine - 2][c0]
-    seams.append((bottom[::-1], bottom, True, root_frame))
+    chain_side = [root_frame] + [chain_frames[chain.at([fine[r]])[0]]
+                                  for r in range(n_fine - 2, real[-2], -1)]      # 自下而上：根图 → 最下面一格的各中间行
+    seams.append((chain_side, chain_side, False, root_frame))
     if seams:
         jobs = [job for f, _, _, n in seams for job in seam_jobs(f, n, SEAM_FRAMES)]
         print(f"[..] 接缝：{len(jobs)} 帧用光流变形从结点过渡到视频自己的帧")
-        results = iter(morph_all(jobs, ext))
+        results = iter(morph_all(jobs, ext, encode=False, workers=workers))
         for frames, target, flip, node in seams:
             set_seam(target, flip, node, [next(results)[0] for _ in seam_jobs(frames, node, SEAM_FRAMES)])
 
-    # 中间行：结点 = 上下两行同一列的结点对齐混合；水平过渡 = 上下两行同一位置的两帧对齐混合；
-    # 中间列以外的垂直过渡 = 同一对结点从 0 到 1 的对齐混合（中间列用垂直链的真实帧）。
-    # 这些都是两个姿势之间的合成，轮廓取交集（solid=1），不会出现半透明的耳朵
+    # 真实行的帧此后只做两件事：给中间行当输入、原样写盘。都换成编码好的字节，主进程里不留上 GB 的数组
+    row_nodes = [[shot(fr, ext) if fr is not None else None for fr in row] for row in row_nodes]
+    row_h = [[[shot(fr, ext) for fr in span] if span else None for span in row] for row in row_h]
+
+    # 中间行：结点 = 上下两行同一列的结点对齐混合，水平过渡 = 上下两行同一位置的两帧对齐混合。
+    # 都是两个姿势之间的合成，轮廓取交集（solid=1）：半透明的耳朵只留在紧挨露出那一行的头两三个中间行里。
+    # 同一对上下帧的各个中间行放进同一个任务：光流只算一遍。
     plan, jobs = [], []
     for i in range(n_rows - 1 if midrows else 0):
-        r = i * stride + 1
-        fine_nodes[r][c0] = chain_frames[chain.at([fine[r]])[0]]
-        fine_h[r] = [[None] * H_FRAMES for _ in range(cols - 1)]
+        levels = list(range(real[i] + 1, real[i + 1]))        # 这一格的中间行（自上而下）
+        if not levels:
+            continue
+        shares = tuple(l / subs[i] for l in range(1, subs[i]))   # 各自在「上行 → 下行」里的位置
+        for r in levels:
+            centre = (chain_side[n_fine - 1 - r] if i == n_rows - 2      # 最下面一格：接缝用过的那几帧
+                      else chain_frames[chain.at([fine[r]])[0]])
+            fine_nodes[r][c0] = shot(centre, ext)              # 中间列：垂直链的真实帧
+            fine_h[r] = [[None] * H_FRAMES for _ in range(cols - 1)]
         for c in range(cols):
             if c != c0:
-                plan.append(("node", r, c))
-                jobs.append((row_nodes[i][c], row_nodes[i + 1][c], np.linspace(0.0, 1.0, 2 * N_FRAMES - 1), 1.0))
+                plan.append(("node", levels, c))
+                jobs.append((row_nodes[i][c], row_nodes[i + 1][c], shares, 1.0))
         for c in range(cols - 1):
             for j in range(1, H_FRAMES - 1):
-                plan.append(("h", r, c, j))
-                jobs.append((row_h[i][c][j], row_h[i + 1][c][j], (0.5,), 1.0))
+                plan.append(("h", levels, c, j))
+                jobs.append((row_h[i][c][j], row_h[i + 1][c][j], shares, 1.0))
     if jobs:
-        print(f"[..] 合成中间行：{len(jobs)} 对帧各算一次双向光流")
-        for key, frames in zip(plan, morph_all(jobs, ext)):
-            if key[0] == "node":
-                _, r, c = key
-                fine_nodes[r][c] = frames[N_FRAMES - 1]
-                v[r - 1][c], v[r][c] = frames[:N_FRAMES], frames[N_FRAMES - 1:]
-            else:
-                _, r, c, j = key
-                fine_h[r][c][j] = frames[0]
-    for r in range(stride - 1, n_fine - 1, stride):       # 中间行的水平过渡，两端接上这一行的结点
-        for c in range(cols - 1):
-            fine_h[r][c][0], fine_h[r][c][-1] = fine_nodes[r][c], fine_nodes[r][c + 1]
+        print(f"[..] 合成中间行：{len(jobs)} 对帧各算一次双向光流，共 {sum(len(j[2]) for j in jobs)} 帧")
+        for key, frames in zip(plan, morph_all(jobs, ext, workers=workers)):
+            for r, fr in zip(key[1], frames):                 # 同一对上下帧的各个中间行
+                if key[0] == "node":
+                    fine_nodes[r][key[2]] = shot(fr, ext)
+                else:
+                    fine_h[r][key[2]][key[3]] = shot(fr, ext)
+    for r in range(n_fine):                                   # 中间行的水平过渡，两端接上这一行的结点
+        if r not in real:
+            for c in range(cols - 1):
+                fine_h[r][c][0], fine_h[r][c][-1] = fine_nodes[r][c], fine_nodes[r][c + 1]
 
-    clips, preview = {}, {}
+    clips = {}
     for r in range(n_fine):
         for c in range(cols):
-            clips[f"k_{r}_{c}"], preview[f"k_{r}_{c}"] = [fine_nodes[r][c]], fine_nodes[r][c]
+            clips[f"k_{r}_{c}"] = [fine_nodes[r][c]]
             if c < cols - 1:
-                clips[f"h_{r}_{c}"], preview[f"h_{r}_{c}"] = fine_h[r][c], fine_h[r][c][H_FRAMES // 2]
-            if r < n_fine - 1 and v[r][c] is not None:
-                clips[f"v_{c}_{r}"], preview[f"v_{c}_{r}"] = v[r][c], v[r][c][N_FRAMES // 2]
+                clips[f"h_{r}_{c}"] = fine_h[r][c]
 
     loops = {}
     for name, clip_name, kind in (("idle_loop", "idle_v2", "loop"), ("pet_react", "pet_react_v2", "once")):
@@ -839,9 +935,9 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     yaws = [y * yaw_max for y in ((-1.0, -0.5) if has["l"] else ()) + (0.0,) + ((0.5, 1.0) if has["r"] else ())]
     pitches = [float(p) for p in pitches]
     contact_sheet([fine_nodes[r][c] for r in range(n_fine) for c in range(cols)],
-                  cols, gen / "preview_nodes.png", tile_w=200)
-    contact_sheet([preview[f"h_{r}_{c}"] for r in range(n_fine) for c in range(cols - 1)],
-                  max(cols - 1, 1), gen / "preview_scan.png", tile_w=200)
+                  cols, gen / "preview_nodes.png", tile_w=100, block=10)
+    contact_sheet([fine_h[r][c][H_FRAMES // 2] for r in range(n_fine) for c in range(cols - 1)],
+                  max(cols - 1, 1), gen / "preview_scan.png", tile_w=100, block=10)
     contact_sheet([chain_frames[n] for n in chain_idx[::4]] + [root_frame], 9,
                   gen / "preview_chain.png", tile_w=150)
     contact_sheet([fr for frames, _ in loops.values() for fr in frames[::6]], 9,
@@ -870,7 +966,8 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     tmp = mpath.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
     tmp.replace(mpath)
-    print(f"[ok] 网格 {n_fine} 行 × {cols} 列，{len(clips)} 个片段，循环剪辑 {list(loops)} → {out}")
+    print(f"[ok] 网格 {n_fine} 行 × {cols} 列（{n_rows} 行真实行 + {n_fine - n_rows} 行中间行），"
+          f"{len(clips)} 个片段，循环剪辑 {list(loops)} → {out}")
 
 
 def main():
@@ -884,14 +981,17 @@ def main():
     p.add_argument("--yaw-max", type=float, default=75.0, help="行扫描尽头那一点的标称偏航角（度）")
     p.add_argument("--format", choices=["webp", "png"], default="webp", help="序列帧格式（Qt 需带 WebP 插件）")
     p.add_argument("--idle-fps", type=int, default=12, help="待机 / 摸摸视频的抽帧帧率")
+    p.add_argument("--pitch-step", type=float, default=PITCH_STEP,
+                   help="相邻两行的目标俯仰间隔（度）：每个真实行区间按它等分成若干中间行（默认 2）")
+    p.add_argument("--workers", type=int, default=None, help="算光流的进程数（默认 CPU 核数的一半）")
     p.add_argument("--no-midrows", dest="midrows", action="store_false",
-                   help="不合成中间行（行数减半、素材更小，但停在两行之间会有叠影）")
+                   help="不合成中间行（只有真实行、素材最小，但鼠标停在两行之间时看到的是双影）")
     p.add_argument("--export-first", action="store_true", help="只分析垂直链，导出各行行扫描的首帧")
     p.add_argument("--preview-only", action="store_true", help="只写预览图，不动素材库")
     a = p.parse_args()
     build(inside(a.gen), inside(a.out), [float(v) for v in a.rows.split(",")],
           [float(v) for v in a.pitches.split(",")], a.yaw_max,
-          a.format, a.idle_fps, a.midrows, a.export_first, a.preview_only)
+          a.format, a.idle_fps, a.midrows, a.export_first, a.preview_only, a.pitch_step, a.workers)
 
 
 if __name__ == "__main__":

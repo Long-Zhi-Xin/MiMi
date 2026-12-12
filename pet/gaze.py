@@ -6,8 +6,9 @@
 - 垂直过渡 v(列, 行区间)：同一列内上下两个结点之间的连续帧。
 
 PoseGrid 把连续的 (yaw, pitch) 映射成若干图层 (片段, 帧号, 权重)：网格线上取对应
-过渡片的帧；单元格内部用上下两行的水平过渡帧按俯仰比例混合，
-越靠近列线、越靠近行间中点，越多的权重交给该列的垂直过渡帧以压低重影。
+过渡片的帧；单元格内部用上下两行的水平过渡帧按俯仰比例混合——行距 2° 左右时叠化出来
+仍是清楚的单个头（行距 6° 时眼睛、耳朵是双影，所以素材的行要密）。
+素材带垂直过渡片时（旧版素材），越靠近列线、越靠近行间中点，越多的权重交给该列的垂直过渡帧。
 权重随姿势连续变化，换片段不会跳变。
 
 GazeTracker 负责手感：鼠标相对头部的方向 → 目标 (yaw, pitch) → 临界阻尼弹簧平滑。
@@ -119,7 +120,7 @@ class GazeTracker:
 
     def __init__(self, yaws, pitches, distance: float = 250.0, engage_radius: float = 640.0,
                  idle_timeout: float = 4.0, omega: float = 16.0, zeta: float = 1.0,
-                 rest_omega: float = 6.0, noise_amp: float = 1.2, settle_eps: float = 0.25):
+                 rest_omega: float = 6.0, noise_amp: float = 0.0, settle_eps: float = 0.25):
         self.yaw_range = (float(yaws[0]), float(yaws[-1]))
         self.pitch_range = (float(pitches[-1]), float(pitches[0]))
         self.distance = distance
@@ -127,7 +128,7 @@ class GazeTracker:
         self.idle_timeout = idle_timeout     # 鼠标静止多久后回正
         self.omega, self.zeta = omega, zeta
         self.rest_omega = rest_omega
-        self.noise_amp = noise_amp           # 跟随中的微小晃动幅度（度），避免姿势完全冻结
+        self.noise_amp = noise_amp           # 跟随中叠加的微动幅度（度）；默认 0，原因见 config.GAZE_NOISE_DEG
         self.settle_eps = settle_eps
         self.reset()
 

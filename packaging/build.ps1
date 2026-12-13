@@ -8,8 +8,11 @@ if ($LASTEXITCODE -ne 0) { throw "pyinstaller 失败" }
 
 $out = Join-Path $PSScriptRoot "dist/MiMi"
 
-# 素材外置：拷到 exe 同目录，用户可自行查看/替换
-Copy-Item -Recurse -Force (Join-Path $PSScriptRoot "../assets") (Join-Path $out "assets")
+# 素材外置：拷到 exe 同目录，用户可自行查看/替换。先清掉上一次拷的那份：素材库里删掉的片段
+#（比如行数变少）靠覆盖拷贝是去不掉的，会一直留在包里
+$assets_out = Join-Path $out "assets"
+if (Test-Path $assets_out) { Remove-Item -Recurse -Force $assets_out }
+Copy-Item -Recurse -Force (Join-Path $PSScriptRoot "../assets") $assets_out
 
 @"
 MiMi 桌面宠物 - 使用说明

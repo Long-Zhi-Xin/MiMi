@@ -130,6 +130,74 @@ def test_switching_mid_fade_keeps_what_was_on_screen(app, frames):
     assert close(rgba(render(w), 30, 40), (128, 0, 128, 255), tol=3)   # 画面不变：红蓝各半
 
 
+def count_updates(w):
+    """只数 Python 这边发起的重绘请求（render() 直接走 paintEvent，不经过 update）。"""
+    calls = []
+    w.update = lambda: calls.append(1)
+    return calls
+
+
+def test_unchanged_picture_is_not_repainted(app, frames):
+    """屏上内容不会变就不重绘：待机动画 12fps、主循环 60tick/s，不拦的话五帧里有四帧是白画的"""
+    w = PetWindow(SIZE, fade_s=0.0, click_through=False)         # 不淡化：只看“内容变没变”这一条
+    calls = count_updates(w)
+    w.show_frame(w.pixmap(frames["red"]), "idle")
+    w.show_frame(w.pixmap(frames["red"]), "idle")                # 同一帧：不重绘
+    assert len(calls) == 1
+    w.show_frame(w.pixmap(frames["blue"]), "idle")               # 换帧：重绘
+    assert len(calls) == 2
+    w.set_breath(0.99)
+    w.show_frame(w.pixmap(frames["blue"]), "idle")               # 呼吸变了：重绘
+    assert len(calls) == 3
+    blend = [(w.pixmap(frames["red"]), 0.5), (w.pixmap(frames["blue"]), 0.5)]
+    w.show_blend(blend, "gaze")
+    w.show_blend(list(blend), "gaze")                            # 同一批帧、同样的权重：不重绘
+    assert len(calls) == 4
+    w.show_blend([(w.pixmap(frames["red"]), 0.6), (w.pixmap(frames["blue"]), 0.4)], "gaze")   # 权重变了
+    assert len(calls) == 5
+
+
+def test_fade_end_repaints_to_drop_the_last_of_old_picture(app, frames):
+    """淡化走完的那一 tick 要再画一次：上一次画的里面还留着一点旧画面，不重绘就会一直停在屏上"""
+    w = PetWindow(SIZE, fade_s=0.2, click_through=False)
+    calls = count_updates(w)
+    w.show_frame(w.pixmap(frames["red"]), "idle")
+    w.show_frame(w.pixmap(frames["blue"]), "pet")
+    assert rgba(render(w), 10, 30) == (255, 0, 0, 255)           # 淡化刚起步：屏上还是旧画面
+    w.advance(0.2)                                               # 淡化走完，这一 tick 没有新帧
+    w.show_frame(w.pixmap(frames["blue"]), "pet")                # 和上次是同一帧，但屏上还是旧画面
+    assert len(calls) == 3
+    assert rgba(render(w), 10, 30) == (0, 0, 255, 255)
+    w.show_frame(w.pixmap(frames["blue"]), "pet")
+    assert len(calls) == 3
+
+
+def test_fade_skips_ahead_when_new_picture_turns_away(app, frames):
+    """新画面转开时淡化提前走完：待机 → 跟随的头一上来就在转，只按时间淡化会是两个头叠着"""
+    w = PetWindow(SIZE, fade_s=0.2, fade_move=10.0, click_through=False)
+    pm = {name: w.pixmap(path) for name, path in frames.items()}
+    w.show_frame(pm["red"], "idle")
+    w.show_blend([(pm["blue"], 1.0)], "gaze")                  # 刚切换：头还没转，画面不变
+    assert rgba(render(w), 10, 30) == (255, 0, 0, 255)
+    w.show_blend([(pm["blue"], 1.0)], "gaze", moved=5.0)       # 转开一半：时钟没走也走到一半
+    assert close(rgba(render(w), 10, 30), (128, 0, 128, 255))
+    w.show_blend([(pm["blue"], 1.0)], "gaze", moved=10.0)      # 转够幅度：旧画面全部让出
+    assert rgba(render(w), 10, 30) == (0, 0, 255, 255) and w._prev is None
+    w.show_blend([(pm["blue"], 1.0)], "gaze", moved=0.0)       # 头又转回来：旧画面不再冒出来
+    assert rgba(render(w), 10, 30) == (0, 0, 255, 255)
+
+
+def test_fade_still_follows_time_when_picture_barely_moves(app, frames):
+    """头几乎不转（幅度进度落后于时间）：仍按 fade_s 淡完"""
+    w = PetWindow(SIZE, fade_s=0.2, fade_move=10.0, click_through=False)
+    pm = {name: w.pixmap(path) for name, path in frames.items()}
+    w.show_frame(pm["red"], "idle")
+    w.show_blend([(pm["blue"], 1.0)], "gaze", moved=1.0)       # 幅度进度只有 0.1
+    assert close(rgba(render(w), 10, 30), (230, 0, 25, 255), tol=3)
+    w.advance(0.15)                                            # 时间进度 0.75 领先
+    assert close(rgba(render(w), 10, 30), (64, 0, 191, 255), tol=3)
+
+
 def test_breath_scales_from_feet(win):
     win.set_breath(0.9)
     win.show_frame(win.frames["red"])
@@ -170,15 +238,67 @@ def test_passthrough_follows_cursor_and_press(app, frames, monkeypatch):
     assert seen == [True, False, True]
 
 
-def test_input_transparent_is_edge_triggered(app, frames):
-    handle = type("Handle", (), {"setFlag": lambda self, flag, on: self.calls.append(on)})()
+class FakeUser32:
+    """记录式的 user32：只认 GetWindowLongW / SetWindowLongW，存一份扩展样式。"""
+
+    def __init__(self, style):
+        self.style = style
+        self.calls = []
+
+    def GetWindowLongW(self, hwnd, index):
+        return self.style
+
+    def SetWindowLongW(self, hwnd, index, value):
+        self.calls.append((hwnd, index, value))
+        self.style = value
+        return self.style
+
+
+def test_click_through_only_touches_the_transparent_bit(monkeypatch):
+    """只翻 WS_EX_TRANSPARENT，分层（WS_EX_LAYERED）和置顶（WS_EX_TOPMOST）原样保留：
+    走 QWindow.setFlag 的话 Qt 会把这两位抹掉再补回去，透明窗口在间隙里闪一帧黑底"""
+    monkeypatch.setattr(window_mod.sys, "platform", "win32")
+    fake = FakeUser32(0x80088)                 # WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST
+    monkeypatch.setattr(window_mod, "_user32", fake)
+    assert window_mod.set_click_through(4321, True)
+    assert fake.style == 0x800A8 and fake.calls == [(4321, window_mod.GWL_EXSTYLE, 0x800A8)]
+    assert window_mod.set_click_through(4321, False)
+    assert fake.style == 0x80088
+
+
+def test_click_through_is_unavailable_off_windows(monkeypatch):
+    monkeypatch.setattr(window_mod.sys, "platform", "darwin")
+    assert not window_mod.set_click_through(4321, True)
+
+
+def test_input_transparent_is_edge_triggered(app, frames, monkeypatch):
+    handle = type("Handle", (), {"winId": lambda self: 4321,
+                                 "setFlag": lambda self, flag, on: self.calls.append(on)})()
     handle.calls = []
+    native = []
+    monkeypatch.setattr(window_mod, "set_click_through", lambda hwnd, on: native.append((hwnd, on)) or True)
     w = PetWindow(SIZE, click_through=True)
     w.windowHandle = lambda: handle
     w.set_input_transparent(True)
     w.set_input_transparent(True)                               # 状态不变：不重复设置
     w.set_input_transparent(False)
-    assert handle.calls == [True, False] and w._through is False
+    assert native == [(4321, True), (4321, False)] and w._through is False
+    assert handle.calls == []                                   # 原生样式改得动：不碰 Qt 的窗口标志
+
+
+def test_input_transparent_falls_back_to_qt_flag_without_native_support(app, frames, monkeypatch):
+    """非 Windows：退回 Qt 的 WindowTransparentForInput"""
+    flags = []
+    handle = type("Handle", (), {"winId": lambda self: 4321,
+                                 "setFlag": lambda self, flag, on: flags.append((flag, on))})()
+    monkeypatch.setattr(window_mod, "set_click_through", lambda hwnd, on: False)
+    w = PetWindow(SIZE, click_through=True)
+    w.windowHandle = lambda: handle
+    w.set_input_transparent(True)
+    w.set_input_transparent(True)                               # 状态不变：不重复设置
+    w.set_input_transparent(False)
+    transparent = Qt.WindowType.WindowTransparentForInput
+    assert flags == [(transparent, True), (transparent, False)] and w._through is False
 
 
 def test_set_scale_rebuilds_frames_and_clears_fade(app, frames):

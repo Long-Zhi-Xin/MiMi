@@ -154,6 +154,38 @@ def test_far_mouse_returns_and_move_resumes():
     assert gt.phase == "off" and gt.tick(1 / 60, (0, 0), (300, -300)) is None
 
 
+def _tracking(gt):
+    gt.tick(0.05, (0, 0), (500, -100))
+    for i in range(30):
+        gt.tick(1 / 60, (0, 0), (500 + i, -100))
+    assert gt.phase == "track"
+
+
+def test_come_back_turns_head_to_front_quickly_then_off():
+    """摸摸 / 拖拽开始前：偏着的头转回正面，不过零；离正面不到 2° 就算到位，不等弹簧真正收敛"""
+    gt = _tracker(noise_amp=0.0)
+    _tracking(gt)
+    assert abs(gt.yaw) + abs(gt.pitch) > 60                          # 头偏着 60° 以上
+    poses = []
+    for _ in range(60):
+        pose = gt.come_back(1 / 60)
+        if pose is None:
+            break
+        poses.append(pose)
+    assert gt.phase == "off" and gt.yaw == gt.pitch == 0.0
+    assert len(poses) <= 23                                          # 约 0.35 秒到位（自然回正要 1 秒以上）
+    assert all(a[0] >= b[0] >= 0.0 and a[1] >= b[1] >= 0.0 for a, b in zip(poses, poses[1:]))
+    last = abs(poses[-1][0]) + abs(poses[-1][1])
+    assert gt.face_eps <= last < 1.3 * gt.face_eps                  # 最后显示的那帧再走一步就到位：离正面只比阈值远一点
+    assert gt.tick(1 / 60, (0, 0), (300, -300)) is None              # 之后和 reset() 一样：先看到鼠标移动才重新跟随
+    assert gt.tick(1 / 60, (0, 0), (305, -300)) is not None
+
+
+def test_come_back_is_noop_when_head_is_already_front():
+    gt = _tracker()
+    assert gt.come_back(1 / 60) is None and gt.phase == "off"
+
+
 def test_noise_is_bounded_and_small():
     gt = _tracker(noise_amp=1.2)
     gt.tick(0.05, (0, 0), (500, -100))

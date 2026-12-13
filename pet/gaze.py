@@ -12,6 +12,7 @@ PoseGrid 把连续的 (yaw, pitch) 映射成若干图层 (片段, 帧号, 权重
 权重随姿势连续变化，换片段不会跳变。
 
 GazeTracker 负责手感：鼠标相对头部的方向 → 目标 (yaw, pitch) → 临界阻尼弹簧平滑。
+摸摸 / 拖拽开始前，调用方改喂 come_back()：把偏着的头转回正面，再切到首帧是正面姿势的素材。
 """
 import math
 from dataclasses import dataclass
@@ -120,7 +121,8 @@ class GazeTracker:
 
     def __init__(self, yaws, pitches, distance: float = 250.0, engage_radius: float = 640.0,
                  idle_timeout: float = 4.0, omega: float = 16.0, zeta: float = 1.0,
-                 rest_omega: float = 6.0, noise_amp: float = 0.0, settle_eps: float = 0.25):
+                 rest_omega: float = 6.0, noise_amp: float = 0.0, settle_eps: float = 0.25,
+                 face_eps: float = 2.0):
         self.yaw_range = (float(yaws[0]), float(yaws[-1]))
         self.pitch_range = (float(pitches[-1]), float(pitches[0]))
         self.distance = distance
@@ -130,6 +132,7 @@ class GazeTracker:
         self.rest_omega = rest_omega
         self.noise_amp = noise_amp           # 跟随中叠加的微动幅度（度）；默认 0，原因见 config.GAZE_NOISE_DEG
         self.settle_eps = settle_eps
+        self.face_eps = face_eps             # 转回正面（come_back）时，离正面不到这么多度就算到位
         self.reset()
 
     def reset(self):
@@ -191,5 +194,19 @@ class GazeTracker:
         if abs(self.yaw) + abs(self.pitch) < self.settle_eps:
             self.yaw = self.pitch = self.v_yaw = self.v_pitch = 0.0
             self.phase = "off"
+            return None
+        return (self.yaw, self.pitch)
+
+    def come_back(self, dt: float):
+        """摸摸 / 拖拽开始前把头转回正面（这期间调用方不再喂 tick，返回值拿去显示）。
+        弹簧和跟随一样快：像被碰了一下转过来看，偏 20° 左右时约 0.25 秒。离正面不到 face_eps 度就算到位并
+        回到 off（等同于 reset）：切到正面素材时要交叉淡化，差这几度的两张头是叠在一起显示的，2° 以内看不出双影；
+        等弹簧真正收敛则要多花一倍时间。返回显示用 (yaw, pitch)，到位返回 None。"""
+        if self.phase == "off":
+            return None
+        self.phase = RETURN
+        self._step(dt, 0.0, 0.0, self.omega)
+        if abs(self.yaw) + abs(self.pitch) < self.face_eps:
+            self.reset()
             return None
         return (self.yaw, self.pitch)

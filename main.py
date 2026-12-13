@@ -12,6 +12,7 @@
 """
 import math
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -105,7 +106,7 @@ def create(tray: bool = True):
                             h_right=gaze_h.h_right if has_h else 0,
                             elev_band_deg=config.ELEV_BAND_DEG,
                             band_dwell_s=config.BAND_DWELL_S)
-    win = PetWindow(ui["disp"], scale=ui["S"], fade_s=config.FADE_S,
+    win = PetWindow(ui["disp"], scale=ui["S"], fade_s=config.FADE_S, fade_move=config.FADE_MOVE_DEG,
                     click_through=config.CLICK_THROUGH)
     warm = iter(gaze.paths() if gaze else ())               # 网格帧分批预热
 
@@ -128,7 +129,20 @@ def create(tray: bool = True):
         return (x + disp[0] / 2, y + disp[1] * config.HEAD_ANCHOR_RATIO)
 
     state = {"paused": False, "animator": Animator(idle), "clip": "idle_sit",
-             "pet_animator": None, "dragging": False, "pet_hint_shown": False, "breath_t": 0.0}
+             "pet_animator": None, "dragging": False, "pet_hint_shown": False, "breath_t": 0.0,
+             "pending": None}            # 摸摸 / 拖拽已经开始但头还偏着：等它转回正面再切素材，见 face_front_then
+
+    def face_front_then(action: str) -> bool:
+        """摸摸 / 拖拽用的素材首帧都是正面姿势，而跟随的头可能正偏着：直接切过去，交叉淡化的是
+        “偏着的头”和“正面的头”，两个头叠在一起（实测连着 8 帧）。所以头还偏着时先把它转回正面
+        （用的是真实转头帧），到位再执行动作。返回 True 表示现在就能开始（本来就正着，或没有姿态网格）。"""
+        if gaze is None:
+            follow.reset()               # 环形帧带：没有能单独转回正面的帧，照旧直接切
+            return True
+        if follow.phase == "off":
+            return True
+        state["pending"] = action
+        return False
 
     # ---------- 摸摸（单击） ----------
 
@@ -142,9 +156,9 @@ def create(tray: bool = True):
             return
         if behavior.state != "idle":
             return
-        follow.reset()                   # 摸摸优先于跟随；pet_react 首尾都是基准姿势
-        win.set_breath(1.0)
-        state["pet_animator"] = Animator(pet_react)
+        win.set_breath(1.0)              # 摸摸优先于跟随；pet_react 首尾都是基准姿势
+        if face_front_then("pet"):
+            state["pet_animator"] = Animator(pet_react)
 
     win.pet_clicked.connect(on_pet_clicked)
 
@@ -152,8 +166,8 @@ def create(tray: bool = True):
 
     def on_drag_began():
         state["dragging"] = True
-        follow.reset()
         win.set_breath(1.0)
+        face_front_then("drag")          # 头偏着的话先转回正面，这期间窗口照常跟手
 
     def on_drag_moved(dx, dy):
         disp = ui["disp"]
@@ -200,6 +214,13 @@ def create(tray: bool = True):
 
     # ---------- 主循环 ----------
 
+    def show_gaze(pose):
+        """显示一个跟随姿势：帧取自姿态网格。"""
+        place(gaze.clip)
+        # moved = 姿势离网格中心多远：跟随总是从中心结点起步，它就是新画面相对切换那一刻转开的幅度
+        win.show_blend([(win.pixmap(gaze.frame_path(l.clip, l.frame)), l.weight)
+                        for l in gaze.grid.resolve(*pose)], moved=math.hypot(*pose))
+
     def track(dt):
         """头眼跟随：显示了一帧跟随画面返回 True，否则 False（调用方播待机 / 行走）。"""
         mouse = QCursor.pos()            # 全局坐标；head 同为全局（ORIGIN+局部）
@@ -218,9 +239,7 @@ def create(tray: bool = True):
         state["breath_t"] += dt          # 网格姿势是静帧：加一点呼吸缩放，别让它像定格
         win.set_breath(1.0 + config.BREATH_AMP
                        * math.sin(2 * math.pi * config.BREATH_HZ * state["breath_t"]))
-        place(gaze.clip)
-        win.show_blend([(win.pixmap(gaze.frame_path(l.clip, l.frame)), l.weight)
-                        for l in gaze.grid.resolve(*pose)])
+        show_gaze(pose)
         return True
 
     def show_current_clip(dt):
@@ -237,6 +256,7 @@ def create(tray: bool = True):
         dt = config.TICK_MS / 1000.0
         win.advance(dt)                  # 交叉淡化时钟
         win.tick_arbiter(dt)             # 推进单击延迟判定（先于行为逻辑）
+        deadline = time.perf_counter() + config.PRELOAD_BUDGET_MS / 1000.0   # 预热别把这一帧的预算吃光
         for _ in range(config.PRELOAD_PER_TICK):
             if not win.has_cache_room():            # 缓存装满就停：再预热只会把最常用的帧挤出去
                 break
@@ -244,6 +264,19 @@ def create(tray: bool = True):
             if path is None:
                 break
             win.pixmap(path)
+            if time.perf_counter() > deadline:      # 至少解一帧；超了预算的留给下一个 tick
+                break
+
+        if state["pending"] is not None:
+            # 摸摸 / 拖拽已经开始，头还在转回正面：这一帧只画它（窗口照常跟手，摆放都在 show_gaze 里）
+            pose = follow.come_back(dt)
+            if pose is not None:
+                show_gaze(pose)
+                win.refresh_passthrough()
+                return
+            action, state["pending"] = state["pending"], None      # 到位：下面照常切到摸摸 / 拖拽的素材
+            if action == "pet":
+                state["pet_animator"] = Animator(pet_react)
 
         if state["dragging"]:
             # 拖拽中：冻结待机首帧，跳过跟随与摸摸，但每 tick 仍摆放让窗口跟手

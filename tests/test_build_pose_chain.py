@@ -150,15 +150,81 @@ def test_key_green_border_noise_does_not_break_keying():
     assert alpha[0, 1] == 0.0 and alpha[20, 30] == 1.0
 
 
+def edge_scene(bg=(0.0, 1.0, 0.0), fur=(1.0, 1.0, 1.0), cover=0.5, size=(60, 60)) -> np.ndarray:
+    """绿底 + 右边一块毛：第 29 列（上下各空 4 像素）是“cover 的毛 + (1−cover) 的背景”——抗锯齿边上的一列像素"""
+    bg, fur = np.array(bg, np.float32), np.array(fur, np.float32)
+    rgb = np.empty((*size, 3), np.float32)
+    rgb[:] = bg
+    rgb[4:-4, 30:] = fur
+    rgb[4:-4, 29] = cover * fur + (1.0 - cover) * bg
+    return rgb
+
+
 def test_key_green_soft_edge_and_despill():
     rgb = np.zeros((12, 12, 3), np.float32)
     rgb[:, :6] = (0.0, 1.0, 0.0)                    # 左半绿底
     rgb[:, 6:] = (0.5, 0.5, 0.5)                    # 右半灰猫
     rgb[6, 6] = (0.5, 0.58, 0.5)                    # 紧贴背景、略带绿的毛边：绿度 0.08
     rgba = bpc.key_green(rgb)
-    assert rgba[6, 6, 3] == pytest.approx(1.0 - (0.08 - 0.04) / (0.40 - 0.04), abs=2e-3)
+    assert rgba[6, 6, 3] == pytest.approx(1.0 - (0.08 - 0.06) / (0.86 - 0.06), abs=2e-3)
     assert rgba[6, 6, 1] <= max(rgba[6, 6, 0], rgba[6, 6, 2]) + 1e-6      # 去溢色
     assert rgba[6, 11, 3] == 1.0 and rgba[6, 11, 1] == pytest.approx(0.5)  # 远离背景：不动
+
+
+def test_key_green_edge_keeps_partial_coverage():
+    """毛边是按覆盖率渐变的，不是按阈值硬切：半覆盖的像素拿到的透明度接近它的覆盖率（旧版直接判成背景）"""
+    alpha = bpc.key_green(edge_scene(cover=0.5))[..., 3]
+    assert alpha[30, 20] == 0.0 and alpha[30, 40] == 1.0
+    assert alpha[30, 29] == pytest.approx(0.45, abs=0.05)
+    faint = bpc.key_green(edge_scene(cover=0.2))[..., 3]
+    assert faint[30, 29] == pytest.approx(0.075, abs=0.05)         # 两成覆盖：淡，但不是 0
+    assert 0 < faint[30, 29] < alpha[30, 29] < 1.0
+
+
+def test_key_green_follows_local_background_level():
+    """背景不是纯绿、猫脚下还有更暗的阴影时，刻度跟着局部背景走：阴影是背景（透明），阴影上的半覆盖像素同样拿得到
+    接近覆盖率的透明度；用整幅同一个刻度的话阴影会被当成半透明的毛"""
+    bg, dark = (12 / 255, 199 / 255, 38 / 255), (5 / 255, 90 / 255, 17 / 255)
+    rgb = edge_scene(bg=bg, fur=np.ones(3, np.float32), size=(90, 80))
+    rgb[50:72, :29] = dark                            # 左下角一片阴影：紧挨着毛边那一列，上下都留了亮背景
+    rgb[56:66, 29] = 0.5 * np.ones(3, np.float32) + 0.5 * np.array(dark, np.float32)
+    alpha = bpc.key_green(rgb)[..., 3]
+    assert alpha[60, 20] == 0.0 and alpha[60, 26] == 0.0 and alpha[60, 28] < 0.1      # 阴影、阴影紧挨毛的像素
+    assert alpha[20, 26] == 0.0 and alpha[20, 28] < 0.1                              # 亮背景紧挨毛的像素
+    assert alpha[60, 29] == pytest.approx(0.55, abs=0.08)
+    assert alpha[20, 29] == pytest.approx(0.45, abs=0.08)
+    assert alpha[60, 40] == 1.0 and alpha[50, 40] == 1.0
+
+
+def test_key_green_fades_dark_fringe_but_keeps_bright_edges():
+    """贴着轮廓的深色细边（接触阴影 / 压缩毛刺：比背景暗、绿度高、外侧紧挨着全透明）透明度减半；同样绿度的亮毛边不动"""
+    rgb = edge_scene()
+    rgb[20:40, 28] = (0.12, 0.30, 0.13)               # 一像素宽的深色细边：绿度 0.17，亮度不到背景的 40%
+    alpha = bpc.key_green(rgb)[..., 3]
+    assert alpha[30, 28] == pytest.approx(bpc.FRINGE_FADE * (1.0 - (0.17 - 0.06) / 0.8), abs=0.02)
+    assert alpha[10, 29] == pytest.approx(0.45, abs=0.05)          # 细边以外的地方照旧是渐变的毛边
+    assert bpc.key_green(edge_scene(cover=0.55, fur=(0.2, 0.18, 0.15)))[30, 29, 3] > 0.4   # 半覆盖的深色毛不在此列
+    rgb = edge_scene()
+    rgb[20:40, 28] = (0.65, 0.78, 0.65)               # 同样绿度（0.13）的亮毛边
+    assert bpc.key_green(rgb)[30, 28, 3] == pytest.approx(1.0 - (0.13 - 0.06) / 0.8, abs=0.05)
+
+
+def test_key_green_unmixes_edge_colour():
+    """半透明像素的颜色要扣掉背景成分：一半深色毛一半背景的像素，颜色就是毛的颜色，而不是被压黑的暗边"""
+    fur = np.array([0.20, 0.18, 0.15], np.float32)
+    out = bpc.key_green(edge_scene(fur=fur))
+    assert out[30, 29, 3] == pytest.approx(0.45, abs=0.05)
+    assert out[30, 29, :3] == pytest.approx(fur, abs=0.04)
+    assert out[30, 40, :3] == pytest.approx(fur, abs=1e-6)             # 实心像素的颜色不动
+
+
+def test_key_green_pockets_follow_background_level():
+    """口袋按背景绿度的比例判定：背景不是纯绿时，爪缝里同色的纯绿小块照样抠掉"""
+    bg = (12 / 255, 199 / 255, 38 / 255)
+    rgb = edge_scene(bg=bg, fur=(0.9, 0.9, 0.9))
+    rgb[30:36, 40:46] = bg
+    alpha = bpc.key_green(rgb)[..., 3]
+    assert alpha[33, 43] == 0.0 and alpha[33, 50] == 1.0
 
 
 def test_premultiply_and_tint():
@@ -376,6 +442,56 @@ def test_adhesion_measures_mean_colour_gap():
     assert bpc.adhesion(a, b) == 255.0                                  # 没有重叠的不透明像素
 
 
+def box_frame(top: int, bottom: int, left: int, right: int, shape=(100, 100)) -> np.ndarray:
+    """成品 uint8 RGBA：指定外接框（画布坐标）的不透明方块"""
+    img = np.zeros((*shape, 4), np.uint8)
+    img[top:bottom, left:right, :3] = 120
+    img[top:bottom, left:right, 3] = 255
+    return img
+
+
+def test_edge_offsets_are_positive_where_the_frame_sticks_out():
+    ref = box_frame(30, 70, 30, 70)
+    assert bpc.edge_offsets(ref, ref) == (0, 0, 0, 0)
+    assert bpc.edge_offsets(box_frame(20, 70, 30, 70), ref) == (10, 0, 0, 0)      # 头画高了
+    assert bpc.edge_offsets(box_frame(30, 80, 30, 70), ref) == (0, 10, 0, 0)      # 身体画低了
+    assert bpc.edge_offsets(box_frame(20, 86, 30, 70), ref) == (10, 16, 0, 0)     # 上下同时变高：被拉长了
+    assert bpc.edge_offsets(box_frame(26, 74, 26, 74), ref) == (4, 4, 4, 4)       # 整体画大了一圈
+    assert bpc.edge_offsets(box_frame(36, 64, 36, 64), ref) == (-6, -6, -6, -6)   # 整体画小了
+    faint = ref.copy()
+    faint[:30, 30:70, 3] = 100                                                    # 半透明的晕边不算轮廓
+    assert bpc.edge_offsets(faint, ref) == (0, 0, 0, 0)
+    empty = np.zeros((100, 100, 4), np.uint8)
+    assert bpc.edge_offsets(empty, ref) == (0, 0, 0, 0) and bpc.edge_offsets(ref, empty) == (0, 0, 0, 0)
+
+
+def test_clearance_measures_room_to_each_canvas_edge():
+    assert bpc.clearance(box_frame(30, 70, 20, 90)) == (30, 30, 20, 10)
+    assert bpc.clearance(box_frame(0, 100, 0, 100)) == (0, 0, 0, 0)
+    speck = box_frame(30, 70, 30, 70)
+    speck[5, 50, 3] = 3                                       # 一粒半透明的毛刺也算轮廓：离上边只剩 5px
+    assert bpc.clearance(speck)[0] == 5
+    assert bpc.clearance(np.zeros((40, 30, 4), np.uint8)) == (40, 40, 30, 30)
+
+
+def test_review_flags_first_frames_that_registration_cannot_fix():
+    """配准只对齐躯干、接缝只管紧挨结点的 4 帧：首帧被画大了 / 画高了，或者耳尖被画幅切掉，只能重生成。"""
+    node = box_frame(30, 70, 30, 70)
+    good = bpc.Clip("g", [], 1.0, [], [], [], top=40)
+    assert bpc.review(node, node, good, seamed=True) == []
+    stretched = bpc.review(box_frame(4, 86, 30, 70), node, good, seamed=True)
+    assert len(stretched) == 1 and "拉长" in stretched[0] and "上 +26 下 +16" in stretched[0]
+    assert "拉长" in bpc.review(box_frame(4, 86, 30, 70), node, good, seamed=False)[0]
+    clipped = bpc.review(node, node, bpc.Clip("c", [], 1.0, [], [], [], top=0), seamed=True)
+    assert len(clipped) == 1 and "耳尖" in clipped[0] and "切到" in clipped[0]
+    assert bpc.review(node, node, bpc.Clip("c", [], 1.0, [], [], [], top=bpc.TOP_CLEAR), seamed=True) == []
+    redrawn = node.copy()
+    redrawn[..., :3] = 140                                                        # 颜色对不上：首帧没被沿用
+    assert any("没被沿用" in note for note in bpc.review(redrawn, node, good, seamed=True))
+    assert all("接缝" not in note for note in bpc.review(redrawn, node, good, seamed=False))
+    assert len(bpc.review(box_frame(4, 86, 30, 70), node, bpc.Clip("c", [], 1.0, [], [], [], top=0), True)) == 2
+
+
 def test_describe_reports_backswing():
     good = bpc.Clip("g", [None] * 3, 1.0, [(0.0, 0.0)] * 3, [0.99] * 3, [0.0, 0.5, 1.0])
     bad = bpc.Clip("b", [None] * 4, 1.0, [(0.0, 0.0)] * 4, [0.99] * 4, [0.0, 0.6, 0.4, 1.0])
@@ -582,26 +698,28 @@ def write_video(path, frames) -> None:
                    input=b"".join(fr.tobytes() for fr in frames), check=True)
 
 
-def make_library(gen, n: int = 24) -> None:
-    """合成一套链式素材（2 行）：根图 + 垂直链（头抬 40px）+ 每行左右各一段行扫描（头横移 48px）。
+def make_library(gen, n: int = 24, raise_px: int = 40) -> None:
+    """合成一套链式素材（2 行）：根图 + 垂直链（头抬 raise_px 像素）+ 每行左右各一段行扫描（头横移 48px）。
     行扫描的首帧比链上对应那一帧低 2px：生成器不会逐像素沿用给它的首帧。"""
     gen.mkdir(parents=True)
     Image.fromarray(cat_frame()).save(gen / "root.png")
-    write_video(gen / "col_up.mp4", [cat_frame(0, -round(40 * i / (n - 1))) for i in range(n)])
-    for i, dy in ((0, -40), (1, 0)):
+    write_video(gen / "col_up.mp4", [cat_frame(0, -round(raise_px * i / (n - 1))) for i in range(n)])
+    for i, dy in ((0, -raise_px), (1, 0)):
         for side, span in (("r", 48), ("l", -48)):
             write_video(gen / f"row_{i}_{side}.mp4",
                         [cat_frame(round(span * t / (n - 1)), dy + 2) for t in range(n)])
 
 
-def average_morph(jobs, ext, **_):
+def average_morph(jobs, ext, encode: bool = True, **_):
     """morph_all 的替身：不配准、直接按比例混合（输入可能是编码好的 Shot，和真的 morph_job 一样先解码）。
-    光流本身另测，这里只看网格结构。"""
+    光流本身另测，这里只看网格结构。返回类型和真的 morph_all 一致：encode 为真（合成中间行）时是编码好的
+    字节，为假（接缝）时是 uint8 帧。"""
     out = []
     for a, b, steps, _ in jobs:
         a, b = bpc.as_array(a), bpc.as_array(b)
-        out.append([np.rint(a.astype(np.float32) * (1.0 - s) + b.astype(np.float32) * s).astype(np.uint8)
-                    for s in steps])
+        frames = [np.rint(a.astype(np.float32) * (1.0 - s) + b.astype(np.float32) * s).astype(np.uint8)
+                  for s in steps]
+        out.append([bpc.encode(fr, ext) for fr in frames] if encode else frames)
     return out
 
 
@@ -662,7 +780,56 @@ def test_build_writes_full_grid_from_chained_clips(tmp_path, monkeypatch, capsys
         assert tops == pytest.approx([255, 191, 128, 64], abs=2)              # 那里的不透明度就是 1 − s
     tops = [top(load(f"k_{r}_2")) for r in range(rows)]   # 中间列自上而下；最下面一格从根图接缝过来，只保证越来越低
     assert tops == sorted(set(tops))
-    assert "首帧与行结点色差" in capsys.readouterr().out
+    log = capsys.readouterr().out
+    assert "首帧与行结点色差" in log and "首帧轮廓 上" in log
+    assert "轮廓离画布边" in log and "[warn]" not in log      # 合成素材的首帧只比重画低 2px，头顶也还在画布里
+
+
+@requires_ffmpeg
+def test_build_warns_when_the_cat_touches_the_canvas_edge(tmp_path, monkeypatch, capsys):
+    """抬头再侧转时耳尖会比根图的头顶高出一截（本批实测 40px）：画布上方的留白不够，耳尖就被切平。"""
+    gen, out = tmp_path / "gen", tmp_path / "assets"
+    monkeypatch.setattr(bpc, "morph_all", average_morph)
+    monkeypatch.setattr(bpc, "TOP_MARGIN", 20)             # 合成素材的头顶离画面上边只有 60px：留白调小，画布顶边才落在画面里
+    # 带中间行：中间行是子进程里编码好的字节，量贴边之前要先解码（第一版在这里崩过，测试替身当时没拦住）
+    args = dict(rows=[1.0, 0.0], pitch_labels=[30.0, 0.0], yaw_max=60.0, ext="png", idle_fps=12, pitch_step=10.0)
+    make_library(gen, raise_px=10)                           # 头顶比根图高 10px，离画布上边还有 10px
+    bpc.build(gen, out, **args)
+    log = capsys.readouterr().out
+    assert "轮廓离画布边：上 ≥" in log and "上 ≥0px" not in log and "[warn]" not in log
+    make_library(tmp_path / "gen2", raise_px=30)             # 头顶高出画布上边 10px
+    shutil.rmtree(out)
+    bpc.build(tmp_path / "gen2", out, **args)
+    log = capsys.readouterr().out
+    assert "[warn] 有帧贴到了画布边上" in log and "（上）" in log
+
+
+@requires_ffmpeg
+def test_build_runs_end_to_end_with_the_real_optical_flow(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("skimage")
+    """不用替身、用真的 morph_all 跑完整条管线。替身的返回类型和真函数不一致时（字节 / 数组），
+    用替身的测试全绿也说明不了真跑得通：带贴边检查的第一版就是这样，58 个测试全过，
+    真素材把 1488 对帧算完才在量贴边时崩掉。"""
+    gen, out = tmp_path / "gen", tmp_path / "assets"
+    make_library(gen, n=6)
+    monkeypatch.setattr(bpc, "H_FRAMES", 3)                # 每个列区间 3 帧：只看路径通不通，不看出图
+    bpc.build(gen, out, rows=[1.0, 0.0], pitch_labels=[40.0, 0.0], yaw_max=60.0, ext="webp", idle_fps=12,
+              pitch_step=20.0)
+    g = json.loads((out / "manifest.json").read_text("utf-8"))["gaze"]
+    assert len(g["pitches"]) == 3 and all(n == 3 for cid, n in g["clips"].items() if cid.startswith("h_"))
+    assert all((out / "gaze" / cid / "frame_000.webp").exists() for cid in g["clips"])
+    log = capsys.readouterr().out
+    assert "轮廓离画布边：上 ≥" in log and "上 ≥0px" not in log and "[warn]" not in log
+
+
+@requires_ffmpeg
+def test_analyse_reports_how_close_the_cat_gets_to_the_top_edge(tmp_path):
+    """生成器会把猫画高、拉长（实测高度 ×1.09），耳尖就被画面上边切掉，成品上是平切缺口。"""
+    gen = tmp_path / "gen"
+    make_library(gen)
+    stage = bpc.make_stage(bpc.fit(bpc.load_root(gen / "root.png"), (H, W)), (H, W))
+    assert bpc.analyse("col_up", gen / "col_up.mp4", stage).top == pytest.approx(20, abs=2)     # 抬到最高时头顶离上边 20px
+    assert bpc.analyse("row_1_r", gen / "row_1_r.mp4", stage).top == pytest.approx(62, abs=2)   # 平视 60px，首帧重画低了 2px
 
 
 @requires_ffmpeg

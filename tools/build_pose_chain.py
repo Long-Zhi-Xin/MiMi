@@ -23,8 +23,11 @@
    局限：合不出“逐渐露出来”的过程。耳朵在哪两行之间隐没，紧挨露出那一行的头三个中间行里它还是半透明的
    （那一行独有的轮廓在这几行里约 65% → 35% → 20%），之后就完全不见，靠近另一行时也不会冒回来；真实行越密淡得越快。
    行差得大的格子（脸型都变了）靠光流也对不齐，想更准就多生成几行真实行（--rows 给更多分数）。
+6. 入库前逐段查三样（review）：首帧色差、首帧轮廓、耳尖离画面上边。生成器大约每六段里有一段把猫竖向拉长约 9%
+   （高度 ×1.09、宽度不变），有的耳尖被画面上边切平；配准只做整体缩放、接缝只管紧挨结点的 4 帧，这些都救不回来，
+   只能换备选。成品的轮廓到画布四边也量一遍：抬头再侧转时耳尖比根图的头顶还高 40px，留白不够就被切平。
 
-输入（默认 raw/pose_grid/gen2/）：
+输入（默认 raw/pose_grid/gen3/）：
     root.png                根图：平视正前，网格中心结点
     col_up.mp4              首帧 = 根图，头从平视抬到最高。中间列的垂直链，各行在中间列的结点都取自它
     row_<i>_r.mp4 / _l.mp4  首帧 = 第 i 行在 col_up 里的那一帧（--export-first 导出），头转向画面右 / 左侧
@@ -65,16 +68,25 @@ H_FRAMES = 32                            # 每个列区间（水平过渡片）�
                                          # 帧少了头一格一格跳（16 帧时每帧 2.5°）；一段行扫描里本来就有 70 多帧可用
 PITCH_STEP = 2.0                         # 相邻两行的目标俯仰间隔（度）：每个真实行区间按它等分（见 subdivs）
 SCAN_NODES = 3                           # 每段行扫描给出的结点数：中间 → 半程 → 尽头
-DEFAULT_ROWS = (1.0, 0.875, 0.75, 0.625, 0.5, 0.25, 0.0)
-DEFAULT_PITCHES = (80.0, 67.5, 55.0, 42.5, 30.0, 12.0, 0.0)   # 各真实行的标称俯仰角（度，目测估计），只给光标映射当刻度
+# 第三批（gen3）：13 行真实行，上一批每两行正中再插一行。--rows 是各行在抬头视频里的进度分数，--pitches 是
+# 目测的名义俯仰角（只给光标映射当刻度）。两批的行对得上：进度 1/.875/.75/.625/.5/.25/0 = 80/67.5/55/42.5/30/12/0°
+DEFAULT_ROWS = (1.0, 0.9375, 0.875, 0.8125, 0.75, 0.6875, 0.625, 0.5625, 0.5, 0.375, 0.25, 0.125, 0.0)
+DEFAULT_PITCHES = (80.0, 73.75, 67.5, 61.25, 55.0, 48.75, 42.5, 36.25, 30.0, 21.0, 12.0, 6.0, 0.0)
 WATERMARK = (0.76, 0.92)                 # 生成器水印（右下角“Z AI生成”）的范围：框内一律当背景
-GREEN_MIN, SOFT_LO, SOFT_HI = 0.12, 0.04, 0.40    # 绿度：算背景 / 软边下界 / 软边上界
-EDGE_BAND, DESPILL = 3, 1.0
-POCKET_GREEN = 0.60                      # 连通域平均绿度超过它即纯绿背景（爪缝里不与边缘连通的小块）
+GREEN_MIN = 0.12                         # 绿度超过它的连通域才算背景 / 口袋
+SOFT_LO = 0.06                           # 绿度不高于它的像素完全不透明（收紧毛边，压掉压缩噪声）
+BG_ZERO = 0.86                           # 绿度达到局部背景的这么多即全透明：背景自己有 ±2% 的起伏，留出余量
+EDGE_BAND = 3                            # 离背景边界多少像素以内才可能是半透明（两侧都是）
+POCKET_RATIO = 0.65                      # 连通域平均绿度 ≥ 背景绿度的这个比例 → 纯绿背景（爪缝里不与边缘连通的小块）
+FRINGE_ALPHA, FRINGE_GAP = 0.45, 0.45    # 贴轮廓的深色细边：透明度高于它、却比四周最低的像素还高出这么多（见 key_green）
+FRINGE_DARK = 0.60                       # ……且亮度不到亮背景的这么多：半覆盖的深色毛（≥ 2/3）不受影响
+FRINGE_FADE = 0.5                        # ……处理办法：透明度乘以它
+UNMIX_FLOOR = 0.25                       # 去底色时覆盖率的下限：再低只会放大噪声
 ALPHA_FLOOR = 6                          # 近透明像素清零：alpha 1~5 的毛刺仍会拦截鼠标点击
 PAD_X, PAD_TOP, PAD_BOTTOM = 60, 80, 30  # 视频帧贴到画布时四周留的空白
 BODY_CUT = 0.50                          # 颈线 = 根图猫高的 50%：其下只用于配准 / 配色，其上才算头部区域
-SIDE_MARGIN, TOP_MARGIN = 56, 40         # 成品画布在猫左右 / 上方留的空白：转开的头、耳朵会伸出身体轮廓
+SIDE_MARGIN, TOP_MARGIN = 56, 64         # 成品画布在猫左右 / 上方留的空白：转开的头、耳朵会伸出身体轮廓
+                                         # （上方 64：抬头再侧转时耳尖比根图的头顶还高 40px，再多留 24px 余量；成品贴边会报警）
 BOTTOM_MARGIN = 16                       # 爪子触地带到画布底边
 # 配准（见 register）：躯干块取猫高的 60% ~ 86%（离地），左右各让开 28px 轮廓；四周留 40px 搜平移
 PATCH_TOP, PATCH_BOTTOM, PATCH_INSET, PATCH_MARGIN, PATCH_BLUR = 0.60, 0.14, 28, 40, 2.5
@@ -82,6 +94,8 @@ SCALE_RANGE = (0.94, 1.06)               # 缩放搜索范围（源帧 → 根�
 SHIFT_SMOOTH = 2.0                       # 逐帧平移量沿时间的高斯平滑（源帧），压掉配准抖动
 SETTLED = 0.97                           # 进度到达末帧的 97% 就算“转到位”
 ADHESION_WARN = 8.0                      # 首帧与行结点的平均色差（1/255）超过它：这段的首帧没被沿用
+EDGE_WARN = 12                           # 首帧轮廓相对结点偏出这么多像素：生成器把猫画大了 / 画高了（实测拉长的 ≥ 25，正常的 ≤ 8）
+TOP_CLEAR = 8                            # 耳尖离画面上边不足这么多像素：算被画幅切到（压缩晕边还要再吃掉一两像素）
 SEAM_FRAMES = 4                          # 紧挨结点的片段，前几帧从结点光流变形到视频自己的帧（见 seam_jobs）
 PROGRESS_BLUR = 8.0                      # 量进度前先把画面模糊掉的像素数（源帧坐标），见 _coarse
 FLOW = dict(attachment=15.0, tightness=0.3, num_warp=10, num_iter=10, prefilter=True)   # TV-L1 光流参数
@@ -144,25 +158,78 @@ def fit(rgb: np.ndarray, size: tuple) -> np.ndarray:
 
 def key_green(rgb: np.ndarray) -> np.ndarray:
     """绿幕抠像：RGB float → RGBA float（0..1）。
-    背景 = 与画面边缘连通的绿色连通域，加上被猫围住的小块纯绿（爪缝里不与边缘连通
-    的“口袋”，按连通域平均绿度判定）；猫内部的绿调像素（黄绿色眼睛）绿度远低于纯绿，
-    不会被抠掉。背景向外 EDGE_BAND 像素内按绿度给软 alpha，并在同一范围内去溢色：
-    g 压到不超过 max(r, b)，白毛边缘不再泛绿。"""
+    透明度就是毛的覆盖率：绿度（g − max(r, b)）在毛（≈0）和背景之间线性变化——不高于 SOFT_LO 全不透明，
+    到局部背景的 BG_ZERO 倍全透明。背景的绿度按“局部”算：猫脚下的软阴影是更暗的绿，生成器给的背景也不是
+    纯绿（第三批是 (12,199,38)，还随时间漂到 (25,191,46)），整幅用同一个刻度，阴影会被当成半透明
+    （实测阴影绿度 0.26~0.37，亮处 0.6）。这里取周围 7 像素内纯背景块的最大平均绿度。
+    只有紧挨背景边界的带内（两侧各 EDGE_BAND 像素）才可能是半透明：带外的背景一律透明，猫一律不透明。
+    旧版只在这条带上给软边，而带内能有的绿度上限又低于判为背景的门槛（GREEN_MIN），透明度只剩 0.78 以上，
+    等于按阈值硬切——边缘是像素级的锯齿，整只猫还被多啃掉一圈（约 1 像素，深色毛处更多）。
+    被猫围住的小块纯绿（爪缝里的口袋）按连通域平均绿度判为背景；猫内部的绿调像素（黄绿色眼睛）
+    绿度远低于背景、不与边缘连通，不会被抠掉。
+    贴着轮廓的深色细边（接触处的阴影、压缩毛刺：一两像素宽，比背景暗得多，透明度却很高，外侧紧挨着全透明
+    的背景——透明度比四周最低处高出 FRINGE_GAP 以上，正常的柔边是逐像素渐变的）透明度减半；只处理深色的，
+    白毛和半覆盖的深色毛不受影响。这些像素同时也是深色毛的抗锯齿，整个清掉就成了锯齿硬边，减半还当过渡用。
+    颜色：半透明像素按估计的覆盖率扣掉背景成分（去底色），带内再去溢色。只压 g 的旧做法会让深色虎斑的
+    毛边黑一圈（50% 的深色毛压完只剩 57% 的亮度）。"""
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     greenness = g - np.maximum(r, b)                       # >0 越绿
+    h, w = greenness.shape
     labels, n = ndimage.label(greenness > GREEN_MIN, structure=np.ones((3, 3), bool))
     border = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
     border = border[border > 0]          # 标号 0 = 非绿像素；帧边缘偶有压缩造成的非绿点，不能算背景
+    edge_bg = np.isin(labels, border)
     counts = np.bincount(labels.ravel(), minlength=n + 1)
     sums = np.bincount(labels.ravel(), weights=greenness.ravel(), minlength=n + 1)
-    pure = (counts > 0) & (sums / np.maximum(counts, 1) > POCKET_GREEN)
-    pure[0] = False
-    bg = np.isin(labels, border) | pure[labels]
-    near = ndimage.binary_dilation(bg, iterations=EDGE_BAND)
-    soft = 1.0 - np.clip((greenness - SOFT_LO) / (SOFT_HI - SOFT_LO), 0.0, 1.0)
-    alpha = np.where(bg, 0.0, np.where(near, soft, 1.0))
-    g2 = np.clip(g - np.where(near, np.clip(greenness, 0.0, None), 0.0) * DESPILL, 0.0, 1.0)
-    return np.stack([r, g2, b, alpha], axis=-1)
+    mean = sums / np.maximum(counts, 1)
+    # 背景色 / 绿度：取画面上边和左右两条窄带（右下角的水印已涂成纯绿，不取下边），只算够绿的像素
+    strip = np.concatenate([rgb[:8].reshape(-1, 3), rgb[:, :4][:int(0.9 * h)].reshape(-1, 3),
+                            rgb[:, -4:][:int(0.9 * h)].reshape(-1, 3)])
+    strip_g = strip[:, 1] - np.maximum(strip[:, 0], strip[:, 2])
+    if len(border):
+        clean = strip_g > POCKET_RATIO * float(np.median(mean[border]))
+    else:
+        clean = np.zeros(len(strip), bool)
+    if int(clean.sum()) >= 64:
+        plate, ref = strip[clean].mean(axis=0), float(strip_g[clean].mean())
+    else:                                # 四边几乎没有背景（猫贴到了边上）：按纯绿算
+        plate, ref = np.array([0.0, 1.0, 0.0], np.float32), 1.0
+    unit = plate / max(ref, 1e-3)        # 单位绿度的背景色：阴影里的背景按局部绿度等比变暗
+    pockets = (counts > 0) & (mean > POCKET_RATIO * ref)
+    pockets[0] = pockets[border] = False                   # 口袋 = 被猫围住的；与边缘连通的那一大块本来就是背景
+    pocket = pockets[labels]
+    bg = edge_bg | pocket
+
+    half = shrink(bg.astype(np.float32), 2)                # 每 2×2 块里背景的占比
+    level = np.where(half > 0.5,                           # 背景过半的块：块内背景像素的平均绿度
+                     shrink(np.where(bg, greenness, 0.0).astype(np.float32), 2) / np.maximum(half, 1e-6), 0.0)
+    rr, cc = np.indices((h, w), np.float32)
+    eb = ndimage.map_coordinates(ndimage.maximum_filter(level, size=7),     # 周围 7 像素内最高的那一块
+                                 ((rr + 0.5) / 2 - 0.5, (cc + 0.5) / 2 - 0.5), order=1, mode="nearest")
+
+    hi = BG_ZERO * eb
+    soft = np.where(hi - SOFT_LO > 0.08,
+                    1.0 - np.clip((greenness - SOFT_LO) / np.maximum(hi - SOFT_LO, 1e-6), 0.0, 1.0), 1.0)
+    zone = (ndimage.binary_dilation(bg, iterations=EDGE_BAND)
+            & ~ndimage.binary_erosion(bg, iterations=EDGE_BAND, border_value=1))
+    alpha = np.where(zone, soft, np.where(bg, 0.0, 1.0))
+    alpha[pocket] = 0.0
+    luma = rgb @ np.array([0.299, 0.587, 0.114], np.float32)
+    dark = luma < FRINGE_DARK * float(plate @ np.array([0.299, 0.587, 0.114], np.float32))
+    # 不能整个清零：这些像素同时也是深色毛的抗锯齿，清掉就成了锯齿硬边。减半——还当过渡用，但不至于实心地显示成一条暗线
+    cliff = alpha - ndimage.minimum_filter(alpha, size=3, mode="nearest")
+    thin = (alpha > FRINGE_ALPHA) & (alpha < 0.98) & dark & (cliff > FRINGE_GAP)
+    alpha = np.where(thin, alpha * FRINGE_FADE, alpha)
+
+    cover = 1.0 - np.clip(greenness / np.maximum(eb, 1e-3), 0.0, 1.0)       # 这一点里毛占多少
+    unmixed = (rgb - (1.0 - cover[..., None]) * (eb[..., None] * unit)) / np.maximum(cover, UNMIX_FLOOR)[..., None]
+    colour = np.where((alpha < 0.98)[..., None], unmixed, rgb)             # 只有半透明像素才去底色
+    np.clip(colour, 0.0, 1.0, out=colour)
+    spill = zone & (colour[..., 1] > np.maximum(colour[..., 0], colour[..., 2]))
+    colour[..., 1][spill] = np.maximum(colour[..., 0], colour[..., 2])[spill]
+    out = np.empty((h, w, 4), np.float32)
+    out[..., :3], out[..., 3] = colour, alpha
+    return out
 
 
 def premultiply(rgba: np.ndarray) -> np.ndarray:
@@ -521,13 +588,15 @@ def _spaced(want: np.ndarray, n: int) -> np.ndarray:
 
 @dataclass
 class Clip:
-    """一段视频：原帧 + 逐帧分析。prog 是各帧在「首帧 → 末帧」之间的进度（0..1）。"""
+    """一段视频：原帧 + 逐帧分析。prog 是各帧在「首帧 → 末帧」之间的进度（0..1）；
+    top 是猫离画面上边最近时有几像素（只看上面 1/4 画面，猫不在那里就是 1/4 画高）。"""
     name: str
     raws: list
     k: float
     shifts: list
     peaks: list
     prog: list
+    top: int = TOP_CLEAR
 
     def at(self, values) -> list:
         """每个目标进度 → 帧号。进度先取单调包络：停顿、回摆不会倒放；视频没走到的进度由最接近的帧顶住。
@@ -552,15 +621,19 @@ def analyse(name: str, video: Path, stage: Stage, fps: int = FPS) -> Clip:
     picks = sorted({0, len(raws) // 2, len(raws) - 1})
     k = float(np.median([register(prep(raws[n]), stage.tpl, stage.box)[0] for n in picks]))
     shifts, peaks, coarse = [], [], []
+    top = len(raws[0]) // 4                                    # 只看上面 1/4 画面：耳尖在那里；没有猫就算 1/4 画高
     for raw in raws:
         pm = prep(raw)
         _, (dx, dy), peak = register(pm, stage.tpl, stage.box, k)
         shifts.append((dx, dy))
         peaks.append(peak)
         coarse.append(_coarse(stage.place(pm, k, dx, dy, stage.y_cut + 1)))
+        clear = (pm[:top, :, 3] > 0.5).any(axis=1)             # 第一个不透明行 = 猫离画面上边几像素；全空时 argmax 会误报成 0
+        if clear.any():
+            top = min(top, int(np.argmax(clear)))
     shifts = smooth_shifts(shifts, SHIFT_SMOOTH)
     prog = [_project(c, coarse[0], coarse[-1], stage.y_cut) for c in coarse]
-    return Clip(name, raws, k, shifts, peaks, prog)
+    return Clip(name, raws, k, shifts, peaks, prog, top)
 
 
 def materialize(clip: Clip, indices, stage: Stage, ext: str) -> list:
@@ -584,6 +657,56 @@ def adhesion(frame, node) -> float:
     if not both.any():
         return 255.0
     return float(np.abs(frame[..., :3].astype(np.float32) - node[..., :3].astype(np.float32))[both].mean())
+
+
+def edge_offsets(frame: np.ndarray, ref: np.ndarray) -> tuple:
+    """两帧（成品 uint8 RGBA，同一画布）各取不透明度过半的区域的外接框，返回 frame 相对 ref 的四边偏差
+    (上, 下, 左, 右)，像素；正数 = frame 的猫在这条边上更靠外（更大）。生成器不逐像素沿用首帧，
+    差几像素是常态；上下同时多出二三十像素，是它把猫拉长了（实测高度 ×1.09）。"""
+    def box(img: np.ndarray) -> tuple:
+        ys, xs = np.nonzero(img[..., 3] > 127)
+        return int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+
+    if not ((frame[..., 3] > 127).any() and (ref[..., 3] > 127).any()):
+        return 0, 0, 0, 0
+    (t0, b0, l0, r0), (t1, b1, l1, r1) = box(frame), box(ref)
+    return t1 - t0, b0 - b1, l1 - l0, r0 - r1
+
+
+def clearance(frame: np.ndarray) -> tuple:
+    """成品帧（uint8 RGBA）的轮廓到画布四条边各剩几像素 (上, 下, 左, 右)；全透明帧按画布大小算。
+    0 = 猫贴到了边上，被切平了（抬头再侧转时耳尖伸出画布上方是常见的）。"""
+    solid = frame[..., 3] > 0
+    rows, cols = np.flatnonzero(solid.any(axis=1)), np.flatnonzero(solid.any(axis=0))
+    if len(rows) == 0 or len(cols) == 0:
+        h, w = frame.shape[:2]
+        return h, h, w, w
+    return (int(rows[0]), int(frame.shape[0] - 1 - rows[-1]), int(cols[0]), int(frame.shape[1] - 1 - cols[-1]))
+
+
+def review(frame: np.ndarray, ref: np.ndarray, clip: Clip, seamed: bool) -> list:
+    """一段视频入库前要提醒的事（空列表 = 没问题）。frame 是它的首帧成品，ref 是它拿去当首帧的那一帧。
+    这些都是配准、接缝救不回来的：配准只对齐躯干，接缝只管紧挨结点的 4 帧。
+    seamed：行扫描（结点旁有接缝）还是待机 / 摸摸（整段原样入库，首帧对不上就是和别的片段接不上）。"""
+    notes = []
+    gap = adhesion(frame, ref)
+    if gap > ADHESION_WARN:
+        notes.append(f"首帧色差 {gap:.0f}/255，没被沿用"
+                     + ("，中间列旁用光流变形接上；脸型都变了的话建议重生成这段" if seamed else "，接回别的片段时会跳一下，建议重生成这段"))
+    edge = edge_offsets(frame, ref)
+    if max(map(abs, edge)) > EDGE_WARN:
+        notes.append(f"首帧里猫的大小或位置变了（轮廓 上 {edge[0]:+d} 下 {edge[1]:+d} 左 {edge[2]:+d} 右 {edge[3]:+d} 像素），"
+                     "头会跟着跳；上下同时多出二三十像素是生成器把猫拉长了，建议重生成这段")
+    if clip.top < TOP_CLEAR:
+        notes.append(f"耳尖离画面上边只剩 {clip.top} 像素，被画幅切到了，建议重生成这段")
+    return notes
+
+
+def tighten(room: list, frames) -> None:
+    """room (上, 下, 左, 右)：逐帧取这些帧的轮廓到画布四条边最近剩几像素（见 clearance）。"""
+    for frame in frames:
+        for k, v in enumerate(clearance(frame)):
+            room[k] = min(room[k], v)
 
 
 def seam_jobs(frames: list, node: np.ndarray, count: int) -> list:
@@ -830,6 +953,8 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     chain_idx = sorted(set(chain.at(fine[:-1])))
     chain_frames = dict(zip(chain_idx, materialize(chain, chain_idx, stage, ext)))
     root_frame = finish(stage.plate, stage.crop, ext)
+    room = list(clearance(root_frame))                 # 所有成品帧的轮廓到画布四条边最近剩几像素 (上, 下, 左, 右)
+    tighten(room, chain_frames.values())
 
     row_nodes = [[None] * cols for _ in range(n_rows)]     # 真实行：各行各列的结点帧
     row_h = [[None] * (cols - 1) for _ in range(n_rows)]   # 真实行：各列区间的 H_FRAMES 帧（左 → 右）
@@ -842,10 +967,13 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
                 continue
             scan = analyse(f"row_{i}_{side}", gen / f"row_{i}_{side}.mp4", stage)
             frames = materialize(scan, scan.at(np.linspace(0.0, 1.0, step * (SCAN_NODES - 1) + 1)), stage, ext)
-            gap = adhesion(frames[0], row_nodes[i][c0])
-            print(f"[ok] row_{i}_{side}: {describe(scan)}，首帧与行结点色差 {gap:.1f}/255"
-                  + ("  [warn] 首帧没被沿用，中间列旁用光流变形接上；脸型都变了的话建议重生成这段"
-                     if gap > ADHESION_WARN else ""))
+            tighten(room, frames)
+            node = row_nodes[i][c0]
+            gap = adhesion(frames[0], node)
+            edge = edge_offsets(frames[0], node)
+            print(f"[ok] row_{i}_{side}: {describe(scan)}，首帧与行结点色差 {gap:.1f}/255，"
+                  f"首帧轮廓 上 {edge[0]:+d} 下 {edge[1]:+d} 左 {edge[2]:+d} 右 {edge[3]:+d}，耳尖离画面上边 ≥{scan.top}px"
+                  + "".join(f"  [warn] {note}" for note in review(frames[0], node, scan, seamed=True)))
             # 行扫描从中间转向 side；片段方向一律 左 → 右，所以左侧的扫描要倒过来切
             spans = ((c0, 0), (c0 + 1, step)) if side == "r" else ((c0 - 1, 0), (c0 - 2, step))
             for c, start in spans:
@@ -902,11 +1030,13 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     if jobs:
         print(f"[..] 合成中间行：{len(jobs)} 对帧各算一次双向光流，共 {sum(len(j[2]) for j in jobs)} 帧")
         for key, frames in zip(plan, morph_all(jobs, ext, workers=workers)):
-            for r, fr in zip(key[1], frames):                 # 同一对上下帧的各个中间行
+            for r, fr in zip(key[1], frames):                 # 同一对上下帧的各个中间行（子进程里已编码成字节）
+                fr = shot(fr, ext)
+                tighten(room, [fr.array])
                 if key[0] == "node":
-                    fine_nodes[r][key[2]] = shot(fr, ext)
+                    fine_nodes[r][key[2]] = fr
                 else:
-                    fine_h[r][key[2]][key[3]] = shot(fr, ext)
+                    fine_h[r][key[2]][key[3]] = fr
     for r in range(n_fine):                                   # 中间行的水平过渡，两端接上这一行的结点
         if r not in real:
             for c in range(cols - 1):
@@ -928,8 +1058,12 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
         clip = analyse(name, video, stage, idle_fps)
         frames = materialize(clip, range(len(clip.raws)), stage, ext)
         loops[clip_name] = (frames, kind)
+        tighten(room, frames)
+        edge = edge_offsets(frames[0], root_frame)
         print(f"[ok] {name}: {len(clip.raws)} 帧 @ {idle_fps}fps，缩放 {clip.k:.4f}，"
-              f"匹配峰值 ≥{min(clip.peaks):.2f}，首帧与根图色差 {adhesion(frames[0], root_frame):.1f}/255")
+              f"匹配峰值 ≥{min(clip.peaks):.2f}，首帧与根图色差 {adhesion(frames[0], root_frame):.1f}/255，"
+              f"首帧轮廓 上 {edge[0]:+d} 下 {edge[1]:+d} 左 {edge[2]:+d} 右 {edge[3]:+d}，耳尖离画面上边 ≥{clip.top}px"
+              + "".join(f"  [warn] {note}" for note in review(frames[0], root_frame, clip, seamed=False)))
 
     # ---------- 预览与写出 ----------
     yaws = [y * yaw_max for y in ((-1.0, -0.5) if has["l"] else ()) + (0.0,) + ((0.5, 1.0) if has["r"] else ())]
@@ -966,16 +1100,21 @@ def build(gen: Path, out: Path, rows, pitch_labels, yaw_max: float, ext: str, id
     tmp = mpath.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), "utf-8")
     tmp.replace(mpath)
+    sides = "上下左右"
+    print(f"[ok] 轮廓离画布边：" + "，".join(f"{s} ≥{r}px" for s, r in zip(sides, room))
+          + ("" if min(room) > 0 else
+             "  [warn] 有帧贴到了画布边上，被切平了（" + "、".join(s for s, r in zip(sides, room) if r == 0)
+             + "）：把 SIDE_MARGIN / TOP_MARGIN 调大再跑一遍"))
     print(f"[ok] 网格 {n_fine} 行 × {cols} 列（{n_rows} 行真实行 + {n_fine - n_rows} 行中间行），"
           f"{len(clips)} 个片段，循环剪辑 {list(loops)} → {out}")
 
 
 def main():
     p = argparse.ArgumentParser(description="链式姿态带素材链：根图 + 首帧接上一段真实帧的视频 → 透明序列帧")
-    p.add_argument("--gen", default="raw/pose_grid/gen2", help="生成素材目录（root.* / col_up / row_* / idle_loop / pet_react）")
+    p.add_argument("--gen", default="raw/pose_grid/gen3", help="生成素材目录（root.* / col_up / row_* / idle_loop / pet_react）")
     p.add_argument("--out", default="assets", help="素材库根目录（项目内）")
     p.add_argument("--rows", default=",".join(str(r) for r in DEFAULT_ROWS),
-                   help="各行（视频扫出来的行）在垂直链里的进度分数，自上而下，最后一个是 0（默认 7 行）")
+                   help="各行（视频扫出来的行）在垂直链里的进度分数，自上而下，最后一个是 0（默认 13 行）")
     p.add_argument("--pitches", default=",".join(str(v) for v in DEFAULT_PITCHES),
                    help="各真实行的标称俯仰角（度），顺序同 --rows，最后一个是 0；中间行取相邻两行的中点")
     p.add_argument("--yaw-max", type=float, default=75.0, help="行扫描尽头那一点的标称偏航角（度）")
